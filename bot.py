@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- SUPER SYNTHETIC BOT  SS1.1  —  15 Min Supertrend Synthetic (Stop & Reverse)
+ SUPER SYNTHETIC BOT  SS1.2  —  15 Min Supertrend Synthetic (Stop & Reverse)
  Flattrade (Noren / Pi API v2) LIVE  ·  AWS EC2  ·  Google Sheet journal  ·  Telegram
 =====================================================================================
  नियम (Pine "15 Min Synthetic Super v4" प्रमाणे) :
@@ -36,7 +36,7 @@ import requests
 import pyotp
 from dotenv import load_dotenv
 
-BOT_VERSION = "SS1.1"
+BOT_VERSION = "SS1.2"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -108,7 +108,7 @@ class Cfg:
     STRIKE_STEP = _i("STRIKE_STEP", 50)
     FREEZE_QTY = _i("FREEZE_QTY", 1800)
     PRODUCT = _e("PRODUCT", "M")                   # M = NRML (positional)
-    EXPIRY_PICK = _e("EXPIRY_PICK", "NEAREST").upper()   # NEAREST / NEXT
+    EXPIRY_PICK = "NEXT"                           # 🆕 SS1.2 — नितीन : नेहमी NEXT (जवळची expiry कधीच नाही), .env मधून बदलत नाही
     SKIP_EXPIRY_DAY = _b("SKIP_EXPIRY_DAY", True)        # expiry च्या दिवशी नवी entry पुढच्या expiry मध्ये
     ROLL_ON_EXPIRY = _b("ROLL_ON_EXPIRY", True)          # चालू trade expiry दिवशी ROLL_TIME ला पुढच्या expiry मध्ये
     ROLL_TIME = _hm(_e("ROLL_TIME", "15:15"), (15, 15))
@@ -523,12 +523,11 @@ class Scrips:
         return opts, exps
 
     def pick_expiry(self, today, after_today=False):
-        ex = [e for e in self.expiries if e >= today]
-        if C.SKIP_EXPIRY_DAY or after_today:
-            ex = [e for e in ex if e > today]
-        if not ex:
-            raise RuntimeError("योग्य expiry सापडली नाही")
-        return ex[1] if C.EXPIRY_PICK == "NEXT" and len(ex) > 1 else ex[0]
+        # 🆕 SS1.2 — नेहमी NEXT : आजपासून पुढची दुसरी expiry (उदा. सोमवार 30-Nov -> 1-Dec नाही, 8-Dec)
+        ex = [e for e in self.expiries if e >= today]        # आजची expiry असली तरी ती "जवळची" समजून वगळा
+        if len(ex) < 2:
+            raise RuntimeError("NEXT expiry सापडली नाही (scripmaster तपासा)")
+        return ex[1]
 
     def get(self, exp, strike, opt):
         return self.opts.get((exp, int(strike), opt))
