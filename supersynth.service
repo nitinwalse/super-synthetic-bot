@@ -1,0 +1,15 @@
+[Unit]
+Description=Super Synthetic Flattrade Bot (15m Supertrend Synthetic)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/super-synthetic-bot
+ExecStart=/home/ubuntu/super-synthetic-bot/venv/bin/python -u bot.py
+Restart=always
+RestartSec=20
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
