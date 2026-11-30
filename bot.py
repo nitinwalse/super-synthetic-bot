@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- SUPER SYNTHETIC BOT  SS1.2  —  15 Min Supertrend Synthetic (Stop & Reverse)
+ SUPER SYNTHETIC BOT  SS1.4  —  15 Min Supertrend Synthetic (Stop & Reverse)
  Flattrade (Noren / Pi API v2) LIVE  ·  AWS EC2  ·  Google Sheet journal  ·  Telegram
 =====================================================================================
  नियम (Pine "15 Min Synthetic Super v4" प्रमाणे) :
@@ -36,7 +36,7 @@ import requests
 import pyotp
 from dotenv import load_dotenv
 
-BOT_VERSION = "SS1.2"
+BOT_VERSION = "SS1.4"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -48,6 +48,7 @@ load_dotenv(os.path.join(BASE, ".env"))
 STATE_FILE = os.path.join(DATA, "state.json")
 TOKEN_FILE = os.path.join(DATA, "token.json")
 HALT_FILE = os.path.join(DATA, "HALT")
+PAUSE_FILE = os.path.join(DATA, "PAUSE")          # 🆕 SS1.3 — /pause : नवीन entry बंद
 TRADES_CSV = os.path.join(DATA, "trades.csv")
 ORDERS_CSV = os.path.join(DATA, "orders.csv")
 PENDING_SHEET = os.path.join(DATA, "pending_sheet.jsonl")
@@ -661,6 +662,10 @@ class Bot:
         self.s = load_state()
         self.last_spot = None
         self.last_line = None
+        self.lock = threading.RLock()        # 🆕 SS1.3 — Telegram commands आणि 15m तपासणी एकाच वेळी orders टाकू नयेत
+        self.last_eval = None                # 🆕 SS1.3 — /status साठी शेवटची तपासणी
+        self.next_event = None
+        self.exit_confirm_until = 0.0
 
     # ---------- helpers ----------
     def halted(self):
@@ -936,6 +941,13 @@ class Bot:
 
     # ---------- main evaluation (प्रत्येक 15m candle close) ----------
     def evaluate(self, kind):
+        with self.lock:
+            return self._evaluate(kind)
+
+    def paused(self):
+        return os.path.exists(PAUSE_FILE)
+
+    def _evaluate(self, kind):
         if self.halted():
             log.warning("HALT file आहे — evaluation skip")
             return
@@ -952,6 +964,7 @@ class Bot:
         d, line, bar = dirs[-1], lines[-1], bars[-1]
         spot = bar["c"]
         self.last_spot, self.last_line = spot, line
+        self.last_eval = {"time": ts(), "kind": kind, "bar": bar["t"].strftime("%d-%b %H:%M"), "spot": spot, "line": line, "dir": d}
         log.info(f"[{kind}] bar {bar['t']:%d-%b %H:%M} C {spot:.2f} ST {line if line is None else round(line, 2)} dir {d} | last_dir {self.s.get('last_dir')}")
 
         pos = self.s.get("position")
@@ -959,13 +972,17 @@ class Bot:
             self.halt("broken position state")
             return
 
-        # 1) पहिल्यांदा चालू — flip ची वाट (entInTrend OFF)
+        # 1) पहिल्यांदा चालू — 🆕 SS1.4 दुरुस्ती : last_dir = मागच्या candle चा trend (Pine prevDir सारखे).
+        #    त्यामुळे पहिल्याच candle वर flip झाला असेल (उदा. 9:15 gap-up) तर तो चुकत नाही.
         if self.s.get("last_dir") is None:
-            self.s["last_dir"] = d
+            prev = dirs[-2] if len(dirs) > 1 else d
+            self.s["last_dir"] = prev
             save_state(self.s)
-            NT.tg(f"🚀 {C.STRATEGY_NAME} सुरू | Supertrend {'UP 🟢' if d == 1 else 'DOWN 🔴'} — पुढच्या flip ची वाट.")
-            self.push_status(d, line, spot)
-            return
+            if prev == d:
+                NT.tg(f"🚀 {C.STRATEGY_NAME} सुरू | Supertrend {'UP 🟢' if d == 1 else 'DOWN 🔴'} — पुढच्या flip ची वाट.")
+                self.push_status(d, line, spot)
+                return
+            NT.tg(f"🚀 {C.STRATEGY_NAME} सुरू | या candle वर FLIP {'UP 🟢' if d == 1 else 'DOWN 🔴'} — entry घेतो.")
 
         flip = d != self.s["last_dir"]
         sig_buy, sig_sell = flip and d == 1, flip and d == -1
@@ -1000,7 +1017,9 @@ class Bot:
         # 5) flip -> नवीन entry
         pos = self.s.get("position")
         entered_ok = True
-        if not pos and flip and not (C.CAP_ON and self.s.get("cap_hit")):
+        if not pos and flip and self.paused():
+            NT.tg(f"⏸ Flip {'UP 🟢' if sig_buy else 'DOWN 🔴'} आला, पण bot PAUSE आहे — नवीन entry घेतली नाही. (/resume ने पुन्हा सुरू)")
+        elif not pos and flip and not (C.CAP_ON and self.s.get("cap_hit")):
             want = "LONG" if sig_buy else "SHORT"
             allowed = C.TRADE_SIDE == "BOTH" or (C.TRADE_SIDE == "BUY" and want == "LONG") or (C.TRADE_SIDE == "SELL" and want == "SHORT")
             if allowed:
@@ -1063,6 +1082,206 @@ class Bot:
         else:
             log.info("reconcile OK")
 
+
+    # ================================================================= 🆕 SS1.3 TELEGRAM COMMANDS
+    HELP_TEXT = ("🤖 Super Synthetic bot — commands\n"
+                 "/status — आत्ताची स्थिती (trend, position, MTM, पुढची तपासणी)\n"
+                 "/pnl — आजचा, या महिन्याचा आणि एकूण नफा\n"
+                 "/trades — शेवटचे 5 trades\n"
+                 "/log — bot चे शेवटचे 8 संदेश\n"
+                 "/pause — नवीन entry बंद (चालू trade चा exit flip वर होत राहील)\n"
+                 "/resume — नवीन entry पुन्हा सुरू\n"
+                 "/exit — चालू position आत्ता बंद (नंतर /exit YES ने खात्री)\n"
+                 "/enter — flat असताना चालू trend नुसार आत्ता entry (नंतर /enter YES)\n"
+                 "/help — ही यादी")
+
+    def tg_reply(self, text):
+        try:
+            requests.post(f"https://api.telegram.org/bot{C.TG_TOKEN}/sendMessage",
+                          data={"chat_id": C.TG_CHAT_ID, "text": text[:4000]}, timeout=15)
+        except Exception as ex:
+            log.warning(f"tg_reply: {ex}")
+
+    def tg_poll_loop(self):
+        url = f"https://api.telegram.org/bot{C.TG_TOKEN}/getUpdates"
+        offset = None
+        try:   # restart आधीचे जुने संदेश वगळा
+            j = requests.get(url, params={"offset": -1, "timeout": 0}, timeout=20).json()
+            if j.get("result"):
+                offset = j["result"][-1]["update_id"] + 1
+        except Exception:
+            pass
+        log.info("Telegram commands ऐकणे सुरू")
+        while True:
+            try:
+                params = {"timeout": 25}
+                if offset is not None:
+                    params["offset"] = offset
+                j = requests.get(url, params=params, timeout=40).json()
+                for u in j.get("result", []):
+                    offset = u["update_id"] + 1
+                    m = u.get("message") or u.get("edited_message") or {}
+                    if str(m.get("chat", {}).get("id")) != str(C.TG_CHAT_ID):
+                        continue                                   # फक्त नितीनचे संदेश
+                    if time.time() - int(m.get("date", 0)) > 300:
+                        continue                                   # 5 मिनिटांपेक्षा जुने नको
+                    txt = (m.get("text") or "").strip()
+                    if txt.startswith("/"):
+                        try:
+                            self.tg_reply(self.handle_cmd(txt))
+                        except Exception as ex:
+                            log.error("cmd error: " + traceback.format_exc())
+                            self.tg_reply(f"⚠️ command error: {str(ex)[:300]}")
+            except Exception as ex:
+                log.warning(f"tg poll: {ex}")
+                time.sleep(10)
+
+    def _market_open_now(self):
+        n = now_ist()
+        return self.is_trading_day(n.date()) and (9, 15) <= (n.hour, n.minute) < (15, 30)
+
+    def _closed_trades(self):
+        try:
+            with open(TRADES_CSV, encoding="utf-8") as f:
+                return list(csv.DictReader(f))
+        except Exception:
+            return []
+
+    def handle_cmd(self, txt):
+        parts = txt.split()
+        cmd = parts[0].lower().split("@")[0]
+        arg = " ".join(parts[1:]).upper()
+        log.info(f"TG command: {txt}")
+        if cmd in ("/help", "/start"):
+            return self.HELP_TEXT
+        if cmd == "/status":
+            return self.status_text()
+        if cmd == "/pnl":
+            return self.pnl_text()
+        if cmd == "/trades":
+            rows = self._closed_trades()[-5:]
+            if not rows:
+                return "अजून एकही trade बंद झालेली नाही."
+            out = ["🧾 शेवटचे trades (नवीन वर)"]
+            for r in reversed(rows):
+                out.append(f"T-{r['trade_no']} {r['side']}\n  {r['entry_time'][5:16]} → {r['exit_time'][5:16]} | pts {r['spot_points']} | Net ₹{float(r['net'] or 0):,.0f} | {r['exit_reason']}")
+            return "\n".join(out)
+        if cmd == "/log":
+            try:
+                with open(os.path.join(LOGS, "bot.log"), encoding="utf-8") as f:
+                    lines = f.read().splitlines()[-8:]
+                return "📋 शेवटचे log\n" + "\n".join(l[11:19] + " " + l.split("| ", 2)[-1][:150] for l in lines)
+            except Exception as ex:
+                return f"log वाचता आला नाही: {ex}"
+        if cmd == "/pause":
+            with open(PAUSE_FILE, "w") as f:
+                f.write(ts())
+            return "⏸ PAUSE : आता नवीन entry घेतली जाणार नाही.\nचालू trade असेल तर तिचा exit flip वर नेहमीसारखा होईल.\nपुन्हा सुरू करायला /resume"
+        if cmd == "/resume":
+            if os.path.exists(PAUSE_FILE):
+                os.remove(PAUSE_FILE)
+            return "▶️ RESUME : नवीन entries पुन्हा सुरू. (पुढच्या flip वर entry)"
+        if cmd == "/enter":       # 🆕 SS1.4 — चुकलेला flip / चालू trend मध्ये लगेच entry
+            if self.s.get("position"):
+                return "आधीच position चालू आहे — /enter लागू नाही."
+            if arg != "YES":
+                self.enter_confirm_until = time.time() + 60
+                le = self.last_eval
+                tr = ("UP 🟢 → BUY (Long Syn)" if le["dir"] == 1 else "DOWN 🔴 → SELL (Short Syn)") if le else "शेवटच्या candle नुसार"
+                return (f"⚠️ आत्ताच्या trend नुसार entry घ्यायची? ({tr})\n"
+                        "खात्री असेल तर 60 सेकंदात पाठवा :  /enter YES")
+            if time.time() > getattr(self, "enter_confirm_until", 0):
+                return "वेळ संपली. आधी /enter पाठवा, मग 60 सेकंदात /enter YES."
+            if not self._market_open_now():
+                return "❌ आत्ता market बंद आहे — entry फक्त 9:15 ते 15:30."
+            if self.paused():
+                return "⏸ Bot PAUSE आहे — आधी /resume."
+            self.enter_confirm_until = 0
+            with self.lock:
+                if not self.api.token:
+                    self.api.login()
+                self.sc.load()
+                bars = self.candles()
+                d = supertrend(bars)[0][-1]
+                self.s["last_dir"] = -d            # flip असल्यासारखे -> नेहमीच्या नियमाने entry
+                save_state(self.s)
+                self._evaluate("bar")
+            return "✅ झाले — वरचा ENTRY संदेश पहा." if self.s.get("position") else "⚠️ Entry झाली नाही — वरचे संदेश / /log पहा."
+        if cmd == "/exit":
+            pos = self.s.get("position")
+            if not pos:
+                return "चालू position नाही — काही बंद करायचे नाही."
+            if arg != "YES":
+                self.exit_confirm_until = time.time() + 60
+                return (f"⚠️ T-{pos['trade_no']} {pos['side']} ({pos['expiry']} {pos['strike']}) आत्ता बंद करायची?\n"
+                        "खात्री असेल तर 60 सेकंदात पाठवा :  /exit YES\n"
+                        "(टीप : exit नंतर पुढच्या flip ला नवीन entry होईल. ती नको असेल तर आधी /pause)")
+            if time.time() > self.exit_confirm_until:
+                return "वेळ संपली. आधी /exit पाठवा, मग 60 सेकंदात /exit YES."
+            if not self._market_open_now():
+                return "❌ आत्ता market बंद आहे — exit फक्त 9:15 ते 15:30 (trading दिवशी) होऊ शकतो."
+            self.exit_confirm_until = 0
+            with self.lock:
+                if not self.api.token:
+                    self.api.login()
+                self.sc.load()
+                try:
+                    spot = float(self.api.quote(C.INDEX_EXCH, C.INDEX_TOKEN).get("lp"))
+                except Exception:
+                    spot = self.last_spot or 0.0
+                ok = self.close_position("MANUAL EXIT (Telegram)", spot)
+            return "✅ Position बंद केली (तपशील वरच्या EXIT संदेशात)." if ok else "❌ Exit पूर्ण झाला नाही — HALT संदेश पहा आणि Flattrade app मध्ये positions तपासा."
+        return "हा command माहित नाही. /help पाठवा."
+
+    def status_text(self):
+        pos = self.s.get("position")
+        le = self.last_eval
+        if le:
+            trend = f"{'UP 🟢' if le['dir'] == 1 else 'DOWN 🔴'} | ST {le['line']:.2f} | Spot {le['spot']:.2f}" if le["line"] else "-"
+            last = f"{le['bar']} candle (तपासले {le['time'][11:16]})"
+        else:
+            ld = self.s.get("last_dir")
+            trend = "-" if ld is None else ("UP 🟢" if ld == 1 else "DOWN 🔴") + " (restart आधीचा)"
+            last = "restart नंतर अजून तपासणी नाही"
+        if pos:
+            p = f"{'BUY (Long Syn)' if pos['side'] == 'LONG' else 'SELL (Short Syn)'} T-{pos['trade_no']} | {pos['expiry']} {pos['strike']} | Entry spot {pos['spot_entry']:.2f}"
+            mt = "- (login नंतर / market वेळेत दिसेल)"
+            if self.api.token:
+                try:
+                    m, l2 = self.mtm()
+                    mt = f"₹{m:,.0f} | " + ", ".join(f"{k[-9:]} {v:.2f}" for k, v in l2.items())
+                except Exception:
+                    pass
+        else:
+            p, mt = "FLAT (flip ची वाट)", "-"
+        dk = now_ist().strftime("%Y-%m-%d")
+        nxt = "-"
+        if self.next_event:
+            nxt = self.next_event[0].strftime("%d-%b %H:%M:%S") + " (" + self.next_event[1] + ")"
+        return (f"📍 {C.STRATEGY_NAME} {BOT_VERSION} | {C.MODE} | Cap {'ON' if C.CAP_ON else 'OFF'} | {'⏸ PAUSE' if self.paused() else '▶️ चालू'}\n"
+                f"🕒 शेवटची तपासणी : {last}\n"
+                f"🚦 Trend : {trend}\n"
+                f"📌 Position : {p}\n"
+                f"💹 Open MTM : {mt}\n"
+                f"📅 आजचा realized ₹{float(self.s.get('day_real', {}).get(dk, 0)):,.0f} | महिना ₹{float(self.s.get('month_real', 0)):,.0f}\n"
+                f"⏭ पुढचे काम : {nxt}\n"
+                f"🛑 HALT : {'होय — ' + open(HALT_FILE, encoding='utf-8').read()[:100] if self.halted() else 'नाही'}")
+
+    def pnl_text(self):
+        rows = self._closed_trades()
+        n = now_ist()
+        tot = sum(float(r["net"] or 0) for r in rows)
+        wins = sum(1 for r in rows if float(r["net"] or 0) > 0)
+        mon = [r for r in rows if r["exit_time"][:7] == n.strftime("%Y-%m")]
+        day = [r for r in rows if r["exit_time"][:10] == n.strftime("%Y-%m-%d")]
+        chg = sum(float(r["charges"] or 0) for r in rows)
+        return (f"💰 P&L (Net = charges वजा)\n"
+                f"आज : ₹{sum(float(r['net'] or 0) for r in day):,.0f} ({len(day)} trades)\n"
+                f"हा महिना : ₹{sum(float(r['net'] or 0) for r in mon):,.0f} ({len(mon)} trades)\n"
+                f"एकूण : ₹{tot:,.0f} ({len(rows)} trades, wins {wins}" + (f", {wins * 100 / len(rows):.0f}%" if rows else "") + ")\n"
+                f"एकूण charges : ₹{chg:,.0f}\n"
+                f"(चालू trade चा MTM /status मध्ये)")
+
     # ---------- schedule ----------
     def schedule(self, d):
         base = datetime(d.year, d.month, d.day, tzinfo=IST)
@@ -1091,6 +1310,8 @@ class Bot:
         log.info(f"===== {C.STRATEGY_NAME} {BOT_VERSION} start | MODE {C.MODE} =====")
         NT.tg(f"▶️ {C.STRATEGY_NAME} {BOT_VERSION} bot चालू | MODE {C.MODE} | Lots {C.LOTS} | Cap {'ON ₹' + format(C.CAP_AMT, ',.0f') if C.CAP_ON else 'OFF'}")
         NT.flush_pending()
+        if C.TG_TOKEN and C.TG_CHAT_ID:
+            threading.Thread(target=self.tg_poll_loop, daemon=True).start()   # 🆕 SS1.3 — Telegram commands
         done = set()
         logged_in_day = None
         while True:
@@ -1130,6 +1351,7 @@ class Bot:
                     time.sleep(min(1800, max(30, (nxt - now).total_seconds())))
                     done = {x for x in done if x[0] == str(d)}
                     continue
+                self.next_event = pending[0]
                 wait = (pending[0][0] - now).total_seconds()
                 time.sleep(max(1, min(wait, 60)))
             except KeyboardInterrupt:
