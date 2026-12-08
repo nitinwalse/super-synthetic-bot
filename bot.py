@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- SUPER SYNTHETIC BOT  SS1.4  —  15 Min Supertrend Synthetic (Stop & Reverse)
+ SUPER SYNTHETIC BOT  SS1.6  —  15 Min Supertrend Synthetic (Stop & Reverse)
  Flattrade (Noren / Pi API v2) LIVE  ·  AWS EC2  ·  Google Sheet journal  ·  Telegram
 =====================================================================================
  नियम (Pine "15 Min Synthetic Super v4" प्रमाणे) :
@@ -10,6 +10,11 @@
    SELL (Short synthetic = ATM PE Buy + ATM CE Sell) : Supertrend हिरवा -> लाल (15m candle close)
    Exit  : उलट flip झाला की exit + लगेच उलट entry (Buy + Sell mode)
    Positional — intraday square-off नाही.  Monthly profit cap (ON/OFF .env मधून).
+ 🆕 SS1.6 ⭐ नियम (नितीन, 9-Dec-2026) — सगळे NIFTY spot points मध्ये, entry spot पासून :
+   Fixed SL 50 pts     : spot उलट 50 pts गेला की लगेच exit (दर 10 सेकंदांनी तपासणी) → पुढच्या flip ची वाट
+   Fixed Target 300 pts: spot बाजूने 300 pts गेला की लगेच exit                          → पुढच्या flip ची वाट
+   3:15 Book           : 15:15 candle close ला नफा ≥ 100 pts असेल तर exit               → पुढच्या flip ची वाट
+   (expiry roll झाला तरी SL/Target मूळ entry spot वरूनच मोजले जातात)
  Flattrade API v2 : orders फक्त registered Static IP वरून, फक्त LIMIT orders -> bot LIMIT + chase वापरतो.
  सगळ्या settings .env मध्ये. Code मध्ये password / TOTP / key कधीही लिहू नका.
 =====================================================================================
@@ -36,7 +41,7 @@ import requests
 import pyotp
 from dotenv import load_dotenv
 
-BOT_VERSION = "SS1.4"
+BOT_VERSION = "SS1.6"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -130,6 +135,15 @@ class Cfg:
     CAP_ON = _b("CAP_ON", False)            # 🆕 SS1.1 — नितीन : cap नको (default OFF)
     CAP_AMT = _f("CAP_AMT", 40000)
     CAP_MTM = _b("CAP_MTM", False)
+    # --- 🆕 SS1.6 ⭐ नियम : Fixed SL / Fixed Target / 3:15 book (NIFTY spot points) ---
+    SL_ON = _b("SL_ON", True)
+    SL_PTS = _f("SL_PTS", 50)
+    TGT_ON = _b("TGT_ON", True)
+    TGT_PTS = _f("TGT_PTS", 300)
+    BOOK_ON = _b("BOOK_ON", True)
+    BOOK_TIME = _hm(_e("BOOK_TIME", "15:15"), (15, 15))
+    BOOK_PTS = _f("BOOK_PTS", 100)
+    RISK_POLL_SEC = _i("RISK_POLL_SEC", 10)        # SL / Target तपासणी किती सेकंदांनी
     # --- Orders (LIMIT + chase) ---
     BUF_PCT = _f("ORDER_BUFFER_PCT", 1.0)
     CHASE_WAIT = _i("CHASE_WAIT_SEC", 6)
@@ -666,6 +680,7 @@ class Bot:
         self.last_eval = None                # 🆕 SS1.3 — /status साठी शेवटची तपासणी
         self.next_event = None
         self.exit_confirm_until = 0.0
+        self.last_tick = None                # 🆕 SS1.6 — SL/Target पहाऱ्याचा शेवटचा spot
 
     # ---------- helpers ----------
     def halted(self):
@@ -770,7 +785,7 @@ class Bot:
         return value / filled_total
 
     # ---------- open synthetic ----------
-    def open_position(self, side, spot, reason, bar_time, roll=False):
+    def open_position(self, side, spot, reason, bar_time, roll=False, ref=None):
         today = now_ist().date()
         self.sc.load()
         exp = self.sc.pick_expiry(today, after_today=roll)
@@ -805,7 +820,8 @@ class Bot:
             legs.append({"bs": bs, "opt": opt, "tsym": inst["tsym"], "token": inst["token"], "qty": qty, "entry": px,
                          "exit": None, "chg": leg_charges(px, qty, bs)})
         pos = {"side": side, "trade_no": tn, "legs": legs, "expiry": str(exp), "strike": atm, "lot": lot, "qty": qty,
-               "entry_time": ts(), "bar_time": str(bar_time), "spot_entry": spot, "entry_reason": reason}
+               "entry_time": ts(), "bar_time": str(bar_time), "spot_entry": spot, "entry_reason": reason,
+               "ref_spot": float(ref) if ref else float(spot)}          # 🆕 SS1.6 — SL/Target चा आधार (roll नंतरही मूळ)
         self.s["position"] = pos
         save_state(self.s)
         rec = self.trade_record(pos, status="OPEN")
@@ -813,8 +829,27 @@ class Bot:
         NT.tg(f"🟢 ENTRY T-{tn} {'BUY (Long Syn)' if side == 'LONG' else 'SELL (Short Syn)'}\n"
               f"Spot {spot:.2f} | {exp} {atm}\n" +
               "\n".join(f"{l['bs']} {l['tsym']} x{l['qty']} @ {l['entry']:.2f}" for l in legs) +
-              f"\nकारण: {reason} | {C.MODE}")
+              f"\nकारण: {reason} | {C.MODE}" + self.levels_text(pos))
         return True
+
+    # ---------- 🆕 SS1.6 ⭐ नियम helpers ----------
+    def ref_spot(self, pos):
+        return float(pos.get("ref_spot") or pos["spot_entry"])
+
+    def open_pts(self, pos, spot):
+        return (float(spot) - self.ref_spot(pos)) * (1 if pos["side"] == "LONG" else -1)
+
+    def levels_text(self, pos):
+        if not pos or pos.get("broken"):
+            return ""
+        sg, ref, out = (1 if pos["side"] == "LONG" else -1), self.ref_spot(pos), []
+        if C.SL_ON:
+            out.append(f"SL {ref - sg * C.SL_PTS:.2f}")
+        if C.TGT_ON:
+            out.append(f"Target {ref + sg * C.TGT_PTS:.2f}")
+        if C.BOOK_ON:
+            out.append(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} ला ≥{C.BOOK_PTS:g} pts म्हणजे {ref + sg * C.BOOK_PTS:.2f} पार असेल तर book")
+        return ("\n🎯 " + " | ".join(out)) if out else ""
 
     # ---------- close synthetic ----------
     def close_position(self, reason, spot):
@@ -995,14 +1030,26 @@ class Bot:
                 self.close_position(f"Month cap {C.CAP_AMT:,.0f}", spot)
                 pos = None
 
+        # 2b) 🆕 SS1.6 — 3:15 book : 15:15 candle close ला नफा ≥ BOOK_PTS असेल तर exit (flip नसताना)
+        hm = (now_ist().hour, now_ist().minute)
+        if pos and C.BOOK_ON and kind in ("bar", "last") and hm >= C.BOOK_TIME and not flip:
+            pts = self.open_pts(pos, spot)
+            log.info(f"3:15 book तपासणी : open {pts:+.2f} pts (हवे ≥ {C.BOOK_PTS:g})")
+            if pts >= C.BOOK_PTS:
+                if not self.close_position(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} Book ≥{C.BOOK_PTS:g} pts", spot):
+                    return
+                self.check_cap()
+                NT.tg(f"📘 {C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book : नफा {pts:+.1f} pts घेतला — आता पुढच्या Supertrend flip ची वाट.")
+                pos = None
+
         # 3) expiry दिवशी roll
         if pos and C.ROLL_ON_EXPIRY and kind == "bar" and pos["expiry"] == str(today) and \
                 (now_ist().hour, now_ist().minute) >= C.ROLL_TIME and not flip:
-            side = pos["side"]
+            side, ref = pos["side"], self.ref_spot(pos)
             if self.close_position("ROLL (expiry)", spot):
                 self.check_cap()
                 if not self.s.get("cap_hit"):
-                    self.open_position(side, spot, "ROLL (नवीन expiry)", bar["t"], roll=True)
+                    self.open_position(side, spot, "ROLL (नवीन expiry)", bar["t"], roll=True, ref=ref)
             pos = self.s.get("position")
 
         # 4) flip -> exit
@@ -1083,13 +1130,52 @@ class Bot:
             log.info("reconcile OK")
 
 
+    # ================================================================= 🆕 SS1.6 ⭐ Fixed SL / Target (दर RISK_POLL_SEC सेकंदांनी)
+    def risk_loop(self):
+        log.info(f"SL/Target पहारा सुरू : SL {'ON ' + format(C.SL_PTS, 'g') if C.SL_ON else 'OFF'} | Target {'ON ' + format(C.TGT_PTS, 'g') if C.TGT_ON else 'OFF'} pts | दर {C.RISK_POLL_SEC} सेकंद")
+        while True:
+            try:
+                time.sleep(max(3, C.RISK_POLL_SEC))
+                if not (C.SL_ON or C.TGT_ON):
+                    continue
+                pos = self.s.get("position")
+                if not pos or pos.get("broken") or self.halted() or not self.api.token or not self._market_open_now():
+                    continue
+                spot = float(self.api.quote(C.INDEX_EXCH, C.INDEX_TOKEN).get("lp"))
+                if not spot or abs(spot - self.ref_spot(pos)) > 3000:        # चुकीचा tick नको
+                    continue
+                self.last_tick = (ts(), spot)
+                with self.lock:
+                    pos = self.s.get("position")                           # lock नंतर पुन्हा वाचा (मध्ये flip झाला असेल)
+                    if not pos or pos.get("broken") or self.halted():
+                        continue
+                    pts = self.open_pts(pos, spot)
+                    reason = None
+                    if C.SL_ON and pts <= -C.SL_PTS:
+                        reason = f"Fixed SL {C.SL_PTS:g} pts"
+                    elif C.TGT_ON and pts >= C.TGT_PTS:
+                        reason = f"Target {C.TGT_PTS:g} pts"
+                    if not reason:
+                        continue
+                    log.info(f"{reason} लागला : spot {spot:.2f} | ref {self.ref_spot(pos):.2f} | {pts:+.2f} pts")
+                    if self.close_position(reason, spot):
+                        self.check_cap()
+                        NT.tg(f"{'🛑' if reason.startswith('Fixed SL') else '🎯'} {reason} लागला ({pts:+.1f} pts, spot {spot:.2f})\n"
+                              f"आता position FLAT — पुढच्या Supertrend flip ला नवीन entry.")
+                        le = self.last_eval
+                        if le:
+                            self.push_status(le["dir"], le["line"], spot)
+            except Exception as ex:
+                log.warning(f"risk_loop: {ex}")
+                time.sleep(15)
+
     # ================================================================= 🆕 SS1.3 TELEGRAM COMMANDS
     HELP_TEXT = ("🤖 Super Synthetic bot — commands\n"
                  "/status — आत्ताची स्थिती (trend, position, MTM, पुढची तपासणी)\n"
                  "/pnl — आजचा, या महिन्याचा आणि एकूण नफा\n"
                  "/trades — शेवटचे 5 trades\n"
                  "/log — bot चे शेवटचे 8 संदेश\n"
-                 "/pause — नवीन entry बंद (चालू trade चा exit flip वर होत राहील)\n"
+                 "/pause — नवीन entry बंद (चालू trade चा exit flip / SL / Target वर होत राहील)\n"
                  "/resume — नवीन entry पुन्हा सुरू\n"
                  "/exit — चालू position आत्ता बंद (नंतर /exit YES ने खात्री)\n"
                  "/enter — flat असताना चालू trend नुसार आत्ता entry (नंतर /enter YES)\n"
@@ -1098,7 +1184,7 @@ class Bot:
     def tg_reply(self, text):
         try:
             requests.post(f"https://api.telegram.org/bot{C.TG_TOKEN}/sendMessage",
-                          data={"chat_id": C.TG_CHAT_ID, "text": text[:4000]}, timeout=15)
+                          data={"chat_id": C.TG_CHAT, "text": text[:4000]}, timeout=15)
         except Exception as ex:
             log.warning(f"tg_reply: {ex}")
 
@@ -1121,7 +1207,7 @@ class Bot:
                 for u in j.get("result", []):
                     offset = u["update_id"] + 1
                     m = u.get("message") or u.get("edited_message") or {}
-                    if str(m.get("chat", {}).get("id")) != str(C.TG_CHAT_ID):
+                    if str(m.get("chat", {}).get("id")) != str(C.TG_CHAT):
                         continue                                   # फक्त नितीनचे संदेश
                     if time.time() - int(m.get("date", 0)) > 300:
                         continue                                   # 5 मिनिटांपेक्षा जुने नको
@@ -1245,6 +1331,9 @@ class Bot:
             last = "restart नंतर अजून तपासणी नाही"
         if pos:
             p = f"{'BUY (Long Syn)' if pos['side'] == 'LONG' else 'SELL (Short Syn)'} T-{pos['trade_no']} | {pos['expiry']} {pos['strike']} | Entry spot {pos['spot_entry']:.2f}"
+            p += self.levels_text(pos)                                        # 🆕 SS1.6
+            if self.last_tick:
+                p += f"\n📡 शेवटचा spot {self.last_tick[1]:.2f} ({self.last_tick[0][11:19]}) = {self.open_pts(pos, self.last_tick[1]):+.1f} pts"
             mt = "- (login नंतर / market वेळेत दिसेल)"
             if self.api.token:
                 try:
@@ -1308,10 +1397,13 @@ class Bot:
 
     def run(self):
         log.info(f"===== {C.STRATEGY_NAME} {BOT_VERSION} start | MODE {C.MODE} =====")
-        NT.tg(f"▶️ {C.STRATEGY_NAME} {BOT_VERSION} bot चालू | MODE {C.MODE} | Lots {C.LOTS} | Cap {'ON ₹' + format(C.CAP_AMT, ',.0f') if C.CAP_ON else 'OFF'}")
+        NT.tg(f"▶️ {C.STRATEGY_NAME} {BOT_VERSION} bot चालू | MODE {C.MODE} | Lots {C.LOTS} | Cap {'ON ₹' + format(C.CAP_AMT, ',.0f') if C.CAP_ON else 'OFF'}\n"
+              f"⭐ SL {C.SL_PTS:g} pts {'✅' if C.SL_ON else '❌'} | Target {C.TGT_PTS:g} pts {'✅' if C.TGT_ON else '❌'} | "
+              f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book ≥{C.BOOK_PTS:g} pts {'✅' if C.BOOK_ON else '❌'} | नंतर पुढच्या flip ची वाट")
         NT.flush_pending()
-        if C.TG_TOKEN and C.TG_CHAT_ID:
+        if C.TG_TOKEN and C.TG_CHAT:
             threading.Thread(target=self.tg_poll_loop, daemon=True).start()   # 🆕 SS1.3 — Telegram commands
+        threading.Thread(target=self.risk_loop, daemon=True).start()          # 🆕 SS1.6 — Fixed SL / Target
         done = set()
         logged_in_day = None
         while True:
