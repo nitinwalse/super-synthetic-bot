@@ -2,19 +2,20 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- SUPER SYNTHETIC BOT  SS1.6  —  15 Min Supertrend Synthetic (Stop & Reverse)
+ SUPER SYNTHETIC BOT  SS2.0  —  15 Min Supertrend Synthetic + EMA100 filter
  Flattrade (Noren / Pi API v2) LIVE  ·  AWS EC2  ·  Google Sheet journal  ·  Telegram
 =====================================================================================
- नियम (Pine "15 Min Synthetic Super v4" प्रमाणे) :
-   BUY  (Long synthetic  = ATM CE Buy + ATM PE Sell) : Supertrend लाल -> हिरवा (15m candle close)
-   SELL (Short synthetic = ATM PE Buy + ATM CE Sell) : Supertrend हिरवा -> लाल (15m candle close)
-   Exit  : उलट flip झाला की exit + लगेच उलट entry (Buy + Sell mode)
-   Positional — intraday square-off नाही.  Monthly profit cap (ON/OFF .env मधून).
- 🆕 SS1.6 ⭐ नियम (नितीन, 9-Dec-2026) — सगळे NIFTY spot points मध्ये, entry spot पासून :
-   Fixed SL 50 pts     : spot उलट 50 pts गेला की लगेच exit (दर 10 सेकंदांनी तपासणी) → पुढच्या flip ची वाट
-   Fixed Target 300 pts: spot बाजूने 300 pts गेला की लगेच exit                          → पुढच्या flip ची वाट
-   3:15 Book           : 15:15 candle close ला नफा ≥ 100 pts असेल तर exit               → पुढच्या flip ची वाट
-   (expiry roll झाला तरी SL/Target मूळ entry spot वरूनच मोजले जातात)
+ 🆕 SS2.0 नियम (नितीन, 16-Dec-2026 · backtest NB-STX4 स्तर A पास) — सगळे levels NIFTY spot points :
+   1) Signal : NIFTY spot 15m Supertrend ATR 14 · factor 3 · hlc3. Candle close ला flip → पुढच्या candle सुरुवातीला entry
+   2) Filter : BUY फक्त कालचा daily close > daily EMA100 (कालपर्यंतचे closes) · SELL फक्त कालचा close < EMA100
+               जुळत नसेल तर entry नाही — flat, पुढच्या flip ची वाट
+   3) Synthetic future (BUY = ATM CE buy + ATM PE sell · SELL = उलट) · MONTHLY expiry · expiry दिवशी 15:15 ला पुढच्या महिन्यात roll
+   4) Exits (जे आधी) : a) उलटा flip (filter जुळला तरच उलटी entry)  b) आपत्कालीन SL 200 pts (लगेच)
+                       c) नफा +100 pts झाला की SL = entry (Breakeven)  d) 15:15 ला नफा ≥ 100 pts → book  e) Target नाही
+   5) Exit नंतर (flip सोडून) त्याच दिशेने परत entry नाही — पुढच्या flip ची वाट
+   6) Lots : LOT_MODE=FIXED → LOTS (पहिला महिना 1–2) · AUTO → भांडवल ÷ (NIFTY × lot × 0.22), खाली round, कमाल 200, प्रत्येक entry ला
+   7) Telegram नोंद : SS2|तारीख|वेळ|BUY/SELL|entry|exit|कारण(FLIP/SL200/BE/BOOK315/ROLL)|pts|lots|₹
+   (roll झाला तरी SL / Breakeven मूळ entry spot वरूनच)
  Flattrade API v2 : orders फक्त registered Static IP वरून, फक्त LIMIT orders -> bot LIMIT + chase वापरतो.
  सगळ्या settings .env मध्ये. Code मध्ये password / TOTP / key कधीही लिहू नका.
 =====================================================================================
@@ -41,7 +42,7 @@ import requests
 import pyotp
 from dotenv import load_dotenv
 
-BOT_VERSION = "SS1.6"
+BOT_VERSION = "SS2.0"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -114,15 +115,15 @@ class Cfg:
     STRIKE_STEP = _i("STRIKE_STEP", 50)
     FREEZE_QTY = _i("FREEZE_QTY", 1800)
     PRODUCT = _e("PRODUCT", "M")                   # M = NRML (positional)
-    EXPIRY_PICK = "NEXT"                           # 🆕 SS1.2 — नितीन : नेहमी NEXT (जवळची expiry कधीच नाही), .env मधून बदलत नाही
+    EXPIRY_PICK = "MONTHLY"                        # 🆕 SS2.0 — नितीन : monthly expiry (आधीचा NEXT weekly नियम बदलला)
     SKIP_EXPIRY_DAY = _b("SKIP_EXPIRY_DAY", True)        # expiry च्या दिवशी नवी entry पुढच्या expiry मध्ये
     ROLL_ON_EXPIRY = _b("ROLL_ON_EXPIRY", True)          # चालू trade expiry दिवशी ROLL_TIME ला पुढच्या expiry मध्ये
     ROLL_TIME = _hm(_e("ROLL_TIME", "15:15"), (15, 15))
     # --- Supertrend ---
     ST_METHOD = _e("ST_METHOD", "CUSTOM").upper()  # CUSTOM (Pine custom) / BUILTIN (ta.supertrend hl2)
-    ST_PERIOD = _i("ST_PERIOD", 10)
-    ST_MULT = _f("ST_MULT", 3.0)
-    ST_SOURCE = _e("ST_SOURCE", "hlc3").lower()    # hlc3 / hl2 / close / ohlc4
+    ST_PERIOD = _i("SS2_ST_ATR", 14)               # 🆕 SS2.0 — ATR 14 (जुना .env ST_PERIOD=10 आता वापरत नाही)
+    ST_MULT = _f("SS2_ST_FACTOR", 3.0)
+    ST_SOURCE = _e("SS2_ST_SOURCE", "hlc3").lower()  # hlc3 / hl2 / close / ohlc4
     ST_ATR_RMA = _b("ST_ATR_RMA", True)            # Pine "Change ATR Calculation Method" ON
     HISTORY_DAYS = _i("HISTORY_DAYS", 30)
     # --- Entry / exit ---
@@ -135,15 +136,22 @@ class Cfg:
     CAP_ON = _b("CAP_ON", False)            # 🆕 SS1.1 — नितीन : cap नको (default OFF)
     CAP_AMT = _f("CAP_AMT", 40000)
     CAP_MTM = _b("CAP_MTM", False)
-    # --- 🆕 SS1.6 ⭐ नियम : Fixed SL / Fixed Target / 3:15 book (NIFTY spot points) ---
-    SL_ON = _b("SL_ON", True)
-    SL_PTS = _f("SL_PTS", 50)
-    TGT_ON = _b("TGT_ON", True)
-    TGT_PTS = _f("TGT_PTS", 300)
+    # --- 🆕 SS2.0 नियम (NIFTY spot points) : आपत्कालीन SL 200 · Breakeven +100 · 15:15 book ≥100 · Target नाही ---
+    SL_PTS = _f("SL_EMERG_PTS", 200)
+    BE_ON = _b("BE_ON", True)
+    BE_PTS = _f("BE_TRIGGER_PTS", 100)
     BOOK_ON = _b("BOOK_ON", True)
     BOOK_TIME = _hm(_e("BOOK_TIME", "15:15"), (15, 15))
     BOOK_PTS = _f("BOOK_PTS", 100)
-    RISK_POLL_SEC = _i("RISK_POLL_SEC", 10)        # SL / Target तपासणी किती सेकंदांनी
+    RISK_POLL_SEC = _i("RISK_POLL_SEC", 10)        # SL / Breakeven तपासणी किती सेकंदांनी
+    # --- 🆕 SS2.0 EMA100 daily filter ---
+    FILTER_ON = _b("EMA_FILTER_ON", True)
+    FILTER_LEN = _i("EMA_FILTER_LEN", 100)
+    # --- 🆕 SS2.0 Lots ---
+    LOT_MODE = _e("LOT_MODE", "FIXED").upper()     # FIXED = LOTS · AUTO = भांडवल ÷ (NIFTY × lot × 0.22)
+    CAPITAL_RS = _f("CAPITAL_RS", 0)               # AUTO : 0 = Flattrade मधले funds
+    LOT_MARGIN_PCT = _f("LOT_MARGIN_PCT", 0.22)
+    LOTS_MAX = _i("LOTS_MAX", 200)
     # --- Orders (LIMIT + chase) ---
     BUF_PCT = _f("ORDER_BUFFER_PCT", 1.0)
     CHASE_WAIT = _i("CHASE_WAIT_SEC", 6)
@@ -538,11 +546,18 @@ class Scrips:
         return opts, exps
 
     def pick_expiry(self, today, after_today=False):
-        # 🆕 SS1.2 — नेहमी NEXT : आजपासून पुढची दुसरी expiry (उदा. सोमवार 30-Nov -> 1-Dec नाही, 8-Dec)
-        ex = [e for e in self.expiries if e >= today]        # आजची expiry असली तरी ती "जवळची" समजून वगळा
-        if len(ex) < 2:
-            raise RuntimeError("NEXT expiry सापडली नाही (scripmaster तपासा)")
-        return ex[1]
+        # 🆕 SS2.0 — MONTHLY : प्रत्येक महिन्याची शेवटची expiry. आज monthly expiry असेल तर पुढचा महिना.
+        last = {}
+        for e in self.expiries:
+            k = (e.year, e.month)
+            if k not in last or e > last[k]:
+                last[k] = e
+        mons = sorted(v for v in last.values() if v >= today)
+        if after_today or C.SKIP_EXPIRY_DAY:
+            mons = [m for m in mons if m > today]
+        if not mons:
+            raise RuntimeError("MONTHLY expiry सापडली नाही (scripmaster तपासा)")
+        return mons[0]
 
     def get(self, exp, strike, opt):
         return self.opts.get((exp, int(strike), opt))
@@ -680,7 +695,8 @@ class Bot:
         self.last_eval = None                # 🆕 SS1.3 — /status साठी शेवटची तपासणी
         self.next_event = None
         self.exit_confirm_until = 0.0
-        self.last_tick = None                # 🆕 SS1.6 — SL/Target पहाऱ्याचा शेवटचा spot
+        self.last_tick = None                # 🆕 SS1.6 — SL पहाऱ्याचा शेवटचा spot
+        self.flt = None                      # 🆕 SS2.0 — आजचा EMA100 filter {day, close, ema, cdate, src}
 
     # ---------- helpers ----------
     def halted(self):
@@ -785,7 +801,8 @@ class Bot:
         return value / filled_total
 
     # ---------- open synthetic ----------
-    def open_position(self, side, spot, reason, bar_time, roll=False, ref=None):
+    def open_position(self, side, spot, reason, bar_time, roll=False, ref=None, lots=None, carry=None):
+        """परत : True = entry झाली · False = fail (पुढच्या candle ला पुन्हा) · None = मुद्दाम skip (lots 0)"""
         today = now_ist().date()
         self.sc.load()
         exp = self.sc.pick_expiry(today, after_today=roll)
@@ -795,7 +812,12 @@ class Bot:
             NT.tg(f"⚠️ {exp} {atm} CE/PE scripmaster मध्ये नाही — entry skip")
             return False
         lot = C.LOT_SIZE or ce["lot"] or 65
-        qty = C.LOTS * lot
+        if lots is None:                                      # 🆕 SS2.0 — प्रत्येक entry ला lots पुन्हा मोजा
+            lots, why = self.calc_lots(spot, lot)
+            if lots < 1:
+                NT.tg(f"⚠️ {side} entry skip — lots 0 ({why}). Flat, पुढच्या flip ची वाट.")
+                return None
+        qty = lots * lot
         self.s["trade_seq"] += 1
         tn = self.s["trade_seq"]
         legs_plan = [("B", "CE", ce), ("S", "PE", pe)] if side == "LONG" else [("B", "PE", pe), ("S", "CE", ce)]
@@ -821,7 +843,8 @@ class Bot:
                          "exit": None, "chg": leg_charges(px, qty, bs)})
         pos = {"side": side, "trade_no": tn, "legs": legs, "expiry": str(exp), "strike": atm, "lot": lot, "qty": qty,
                "entry_time": ts(), "bar_time": str(bar_time), "spot_entry": spot, "entry_reason": reason,
-               "ref_spot": float(ref) if ref else float(spot)}          # 🆕 SS1.6 — SL/Target चा आधार (roll नंतरही मूळ)
+               "ref_spot": float(ref) if ref else float(spot),          # 🆕 SS1.6 — SL चा आधार (roll नंतरही मूळ)
+               "lots": lots, "be_armed": bool((carry or {}).get("be_armed")), "peak_pts": float((carry or {}).get("peak_pts", 0.0))}
         self.s["position"] = pos
         save_state(self.s)
         rec = self.trade_record(pos, status="OPEN")
@@ -829,7 +852,7 @@ class Bot:
         NT.tg(f"🟢 ENTRY T-{tn} {'BUY (Long Syn)' if side == 'LONG' else 'SELL (Short Syn)'}\n"
               f"Spot {spot:.2f} | {exp} {atm}\n" +
               "\n".join(f"{l['bs']} {l['tsym']} x{l['qty']} @ {l['entry']:.2f}" for l in legs) +
-              f"\nकारण: {reason} | {C.MODE}" + self.levels_text(pos))
+              f"\nकारण: {reason} | Lots {lots} ({C.LOT_MODE}) | {C.MODE}" + self.levels_text(pos))
         return True
 
     # ---------- 🆕 SS1.6 ⭐ नियम helpers ----------
@@ -843,16 +866,106 @@ class Bot:
         if not pos or pos.get("broken"):
             return ""
         sg, ref, out = (1 if pos["side"] == "LONG" else -1), self.ref_spot(pos), []
-        if C.SL_ON:
-            out.append(f"SL {ref - sg * C.SL_PTS:.2f}")
-        if C.TGT_ON:
-            out.append(f"Target {ref + sg * C.TGT_PTS:.2f}")
+        if pos.get("be_armed"):
+            out.append(f"🔒 SL = entry {ref:.2f} (Breakeven चालू)")
+        else:
+            out.append(f"SL {ref - sg * C.SL_PTS:.2f} ({C.SL_PTS:g} pts)")
+            if C.BE_ON:
+                out.append(f"{ref + sg * C.BE_PTS:.2f} गाठला की SL = entry")
         if C.BOOK_ON:
             out.append(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} ला ≥{C.BOOK_PTS:g} pts म्हणजे {ref + sg * C.BOOK_PTS:.2f} पार असेल तर book")
         return ("\n🎯 " + " | ".join(out)) if out else ""
 
+    # ---------- 🆕 SS2.0 lots ----------
+    def broker_capital(self):
+        lim = self.api.limits()
+        g = lambda k: float(lim.get(k, 0) or 0)
+        return g("cash") + g("payin") + g("brkcollamt") - g("payout")
+
+    def calc_lots(self, spot, lot):
+        per = spot * lot * C.LOT_MARGIN_PCT
+        if C.LOT_MODE == "AUTO":
+            cap = C.CAPITAL_RS if C.CAPITAL_RS > 0 else self.broker_capital()
+            n = int(cap // per) if per > 0 else 0
+            return min(n, C.LOTS_MAX), f"AUTO भांडवल ₹{cap:,.0f} ÷ ₹{per:,.0f}"
+        return min(C.LOTS, C.LOTS_MAX), "FIXED"
+
+    # ---------- 🆕 SS2.0 EMA100 daily filter ----------
+    def daily_closes(self):
+        """[(date, close)] जुने -> नवीन, आजचा दिवस वगळून. आधी Flattrade EODChartData, नाहीतर Yahoo ^NSEI."""
+        today = now_ist().date()
+        et = now_ist()
+        st = et - timedelta(days=800)
+        for sym in ("NSE:Nifty 50", "NSE:NIFTY", "NSE:NIFTY INDEX", "NSE:NIFTY 50"):
+            try:
+                j = self.api.call("EODChartData", {"sym": sym, "from": str(int(st.timestamp())), "to": str(int(et.timestamp()))})
+                if not isinstance(j, list) or not j:
+                    continue
+                out = {}
+                for r in j:
+                    if isinstance(r, str):
+                        r = json.loads(r)
+                    t = r.get("time") or r.get("ssboe")
+                    d = None
+                    if str(t).isdigit():
+                        d = datetime.fromtimestamp(int(t), IST).date()
+                    else:
+                        d = _pdate(str(t).split(" ")[0])
+                    cl = float(r.get("intc") or 0)
+                    if d and cl > 0 and d < today:
+                        out[d] = cl
+                if len(out) >= C.FILTER_LEN + 20:
+                    return sorted(out.items()), "Flattrade " + sym
+            except Exception as ex:
+                log.warning(f"EODChartData {sym}: {ex}")
+        try:
+            r = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI", params={"range": "3y", "interval": "1d"},
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=20).json()["chart"]["result"][0]
+            out = {}
+            for t, cl in zip(r["timestamp"], r["indicators"]["quote"][0]["close"]):
+                d = datetime.fromtimestamp(int(t), IST).date()
+                if cl and d < today:
+                    out[d] = float(cl)
+            if len(out) >= C.FILTER_LEN + 20:
+                return sorted(out.items()), "Yahoo ^NSEI"
+        except Exception as ex:
+            log.warning(f"Yahoo daily: {ex}")
+        return [], "कोणताही source नाही"
+
+    def filter_info(self, force=False):
+        today = str(now_ist().date())
+        if self.flt and self.flt.get("day") == today and not force:
+            return self.flt
+        rows, src = self.daily_closes()
+        if len(rows) < C.FILTER_LEN + 20:
+            self.flt = {"day": today, "ok": False, "src": src}
+            NT.tg(f"⚠️ EMA{C.FILTER_LEN} filter : daily data मिळाला नाही ({src}) — आज नवीन entry बंद (चालू trade चे exits चालू).")
+            return self.flt
+        k = 2.0 / (C.FILTER_LEN + 1)
+        ema = rows[0][1]
+        for _, c in rows[1:]:
+            ema = c * k + ema * (1 - k)
+        cdate, close = rows[-1]
+        self.flt = {"day": today, "ok": True, "close": close, "ema": ema, "cdate": str(cdate), "src": src,
+                    "allow": "BUY" if close > ema else ("SELL" if close < ema else "NONE")}
+        log.info(f"EMA filter : {self.flt}")
+        NT.tg(f"📏 EMA{C.FILTER_LEN} filter ({cdate} चा close) : {close:,.2f} vs EMA {ema:,.2f} → आज फक्त "
+              f"{'BUY 🟢' if close > ema else 'SELL 🔴'} entries | data : {src}")
+        return self.flt
+
+    def filter_allows(self, want):
+        if not C.FILTER_ON:
+            return True, "filter OFF"
+        f = self.filter_info()
+        if not f.get("ok"):
+            return False, "daily data नाही"
+        need = "BUY" if want == "LONG" else "SELL"
+        if f["allow"] == need:
+            return True, f"close {f['close']:,.2f} {'>' if need == 'BUY' else '<'} EMA {f['ema']:,.2f}"
+        return False, f"कालचा close {f['close']:,.2f} {'<' if need == 'BUY' else '>'} EMA{C.FILTER_LEN} {f['ema']:,.2f}"
+
     # ---------- close synthetic ----------
-    def close_position(self, reason, spot):
+    def close_position(self, reason, spot, code="FLIP"):
         pos = self.s["position"]
         if not pos:
             return True
@@ -889,8 +1002,12 @@ class Bot:
         self.s["day_real"] = {dk: float(self.s["day_real"].get(dk, 0)) + net}
         self.s["position"] = None
         save_state(self.s)
+        pts = (spot - pos["spot_entry"]) * (1 if pos["side"] == "LONG" else -1)
+        nw = now_ist()
         NT.tg(f"{'✅' if net >= 0 else '🔻'} EXIT T-{tn} {pos['side']}\nकारण: {reason} | Spot {pos['spot_entry']:.2f} → {spot:.2f}\n"
-              f"Gross ₹{gross:,.0f} | Charges ₹{chg:,.0f} | Net ₹{net:,.0f}\nया महिन्याचा नफा ₹{self.s['month_real']:,.0f}")
+              f"Gross ₹{gross:,.0f} | Charges ₹{chg:,.0f} | Net ₹{net:,.0f}\nया महिन्याचा नफा ₹{self.s['month_real']:,.0f}\n"
+              f"SS2|{nw:%Y-%m-%d}|{nw:%H:%M}|{'BUY' if pos['side'] == 'LONG' else 'SELL'}|{pos['spot_entry']:.2f}|{spot:.2f}|"
+              f"{code}|{pts:+.1f}|{pos.get('lots', C.LOTS)}|₹{net:,.0f}")
         return True
 
     def trade_record(self, pos, status):
@@ -905,7 +1022,7 @@ class Bot:
                 "spot_entry": r2(pos.get("spot_entry")), "spot_exit": r2(pos.get("spot_exit")), "spot_points": r2(sp_pts),
                 "ce_tsym": ce.get("tsym", ""), "ce_side": ce.get("bs", ""), "ce_entry": r2(ce.get("entry")), "ce_exit": r2(ce.get("exit")),
                 "pe_tsym": pe.get("tsym", ""), "pe_side": pe.get("bs", ""), "pe_entry": r2(pe.get("entry")), "pe_exit": r2(pe.get("exit")),
-                "lots": C.LOTS, "qty": pos.get("qty"), "gross": r2(pos.get("gross")), "charges": r2(pos.get("charges")),
+                "lots": pos.get("lots", C.LOTS), "qty": pos.get("qty"), "gross": r2(pos.get("gross")), "charges": r2(pos.get("charges")),
                 "net": r2(pos.get("net")), "mode": C.MODE}
 
     def mtm(self):
@@ -1007,6 +1124,26 @@ class Bot:
             self.halt("broken position state")
             return
 
+        # 0) 🆕 SS2.0 — Supertrend settings बदलले (ATR 10 → 14) : जुना last_dir नव्या trend शी जुळवा
+        sig = f"{C.ST_METHOD}-{C.ST_PERIOD}-{C.ST_MULT:g}-{C.ST_SOURCE}"
+        if self.s.get("st_sig") != sig:
+            self.s["st_sig"] = sig
+            self.s["last_dir"] = (1 if pos["side"] == "LONG" else -1) if pos else None
+            save_state(self.s)
+            NT.tg(f"🔧 Supertrend आता {sig}. " + (f"चालू {pos['side']} trade नव्या trend शी तपासतो — उलटा असेल तर flip नियम लागेल."
+                                                    if pos else "पुढच्या flip ची वाट."))
+
+        # 0b) 🆕 SS2.0 — Breakeven : शेवटच्या 15m candle चा high/low पण तपासा (10 सेकंदाचा पहारा चुकला तरी)
+        if pos and C.BE_ON and not pos.get("be_armed"):
+            try:
+                if bar["t"] > datetime.fromisoformat(str(pos.get("bar_time"))):
+                    sg, ref = (1 if pos["side"] == "LONG" else -1), self.ref_spot(pos)
+                    fav = (bar["h"] - ref) if sg == 1 else (ref - bar["l"])
+                    if fav >= C.BE_PTS:
+                        self.arm_be(pos, fav)
+            except Exception as ex:
+                log.warning(f"BE bar check: {ex}")
+
         # 1) पहिल्यांदा चालू — 🆕 SS1.4 दुरुस्ती : last_dir = मागच्या candle चा trend (Pine prevDir सारखे).
         #    त्यामुळे पहिल्याच candle वर flip झाला असेल (उदा. 9:15 gap-up) तर तो चुकत नाही.
         if self.s.get("last_dir") is None:
@@ -1027,7 +1164,7 @@ class Bot:
             m, _ = self.mtm()
             self.check_cap(m)
             if self.s.get("cap_hit"):
-                self.close_position(f"Month cap {C.CAP_AMT:,.0f}", spot)
+                self.close_position(f"Month cap {C.CAP_AMT:,.0f}", spot, "CAP")
                 pos = None
 
         # 2b) 🆕 SS1.6 — 3:15 book : 15:15 candle close ला नफा ≥ BOOK_PTS असेल तर exit (flip नसताना)
@@ -1036,7 +1173,7 @@ class Bot:
             pts = self.open_pts(pos, spot)
             log.info(f"3:15 book तपासणी : open {pts:+.2f} pts (हवे ≥ {C.BOOK_PTS:g})")
             if pts >= C.BOOK_PTS:
-                if not self.close_position(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} Book ≥{C.BOOK_PTS:g} pts", spot):
+                if not self.close_position(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} Book ≥{C.BOOK_PTS:g} pts", spot, "BOOK315"):
                     return
                 self.check_cap()
                 NT.tg(f"📘 {C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book : नफा {pts:+.1f} pts घेतला — आता पुढच्या Supertrend flip ची वाट.")
@@ -1045,17 +1182,18 @@ class Bot:
         # 3) expiry दिवशी roll
         if pos and C.ROLL_ON_EXPIRY and kind == "bar" and pos["expiry"] == str(today) and \
                 (now_ist().hour, now_ist().minute) >= C.ROLL_TIME and not flip:
-            side, ref = pos["side"], self.ref_spot(pos)
-            if self.close_position("ROLL (expiry)", spot):
+            side, ref, lots = pos["side"], self.ref_spot(pos), pos.get("lots")
+            carry = {"be_armed": pos.get("be_armed"), "peak_pts": pos.get("peak_pts", 0.0)}
+            if self.close_position("ROLL (expiry)", spot, "ROLL"):
                 self.check_cap()
                 if not self.s.get("cap_hit"):
-                    self.open_position(side, spot, "ROLL (नवीन expiry)", bar["t"], roll=True, ref=ref)
+                    self.open_position(side, spot, "ROLL (पुढचा महिना)", bar["t"], roll=True, ref=ref, lots=lots, carry=carry)
             pos = self.s.get("position")
 
         # 4) flip -> exit
         ok = True
         if pos and ((pos["side"] == "LONG" and sig_sell) or (pos["side"] == "SHORT" and sig_buy)):
-            ok = self.close_position("ST Flip DOWN" if sig_sell else "ST Flip UP", spot)
+            ok = self.close_position("ST Flip DOWN" if sig_sell else "ST Flip UP", spot, "FLIP")
             if ok:
                 self.check_cap()
         if not ok:
@@ -1070,7 +1208,12 @@ class Bot:
             want = "LONG" if sig_buy else "SHORT"
             allowed = C.TRADE_SIDE == "BOTH" or (C.TRADE_SIDE == "BUY" and want == "LONG") or (C.TRADE_SIDE == "SELL" and want == "SHORT")
             if allowed:
-                entered_ok = self.open_position(want, spot, "ST Flip UP" if sig_buy else "ST Flip DOWN", bar["t"])
+                fok, fwhy = self.filter_allows(want)                     # 🆕 SS2.0 — EMA100 filter
+                if fok:
+                    entered_ok = self.open_position(want, spot, ("ST Flip UP" if sig_buy else "ST Flip DOWN") + f" · {fwhy}", bar["t"]) is not False
+                else:
+                    NT.tg(f"🚫 Flip {'UP 🟢' if sig_buy else 'DOWN 🔴'} आला, पण filter : {fwhy} → {'BUY' if sig_buy else 'SELL'} नाही.\n"
+                          f"Position FLAT — पुढच्या flip ची वाट.")
         # entry fail झाली तर last_dir बदलू नका -> पुढच्या candle ला पुन्हा प्रयत्न
         if entered_ok:
             self.s["last_dir"] = d
@@ -1130,14 +1273,18 @@ class Bot:
             log.info("reconcile OK")
 
 
-    # ================================================================= 🆕 SS1.6 ⭐ Fixed SL / Target (दर RISK_POLL_SEC सेकंदांनी)
+    # ================================================================= 🆕 SS2.0 आपत्कालीन SL 200 + Breakeven (दर RISK_POLL_SEC सेकंदांनी)
+    def arm_be(self, pos, fav):
+        pos["be_armed"] = True
+        pos["peak_pts"] = max(float(pos.get("peak_pts", 0.0)), float(fav))
+        save_state(self.s)
+        NT.tg(f"🔒 Breakeven चालू — T-{pos['trade_no']} नफा +{fav:.1f} pts झाला. आता SL = entry {self.ref_spot(pos):.2f}")
+
     def risk_loop(self):
-        log.info(f"SL/Target पहारा सुरू : SL {'ON ' + format(C.SL_PTS, 'g') if C.SL_ON else 'OFF'} | Target {'ON ' + format(C.TGT_PTS, 'g') if C.TGT_ON else 'OFF'} pts | दर {C.RISK_POLL_SEC} सेकंद")
+        log.info(f"SL पहारा सुरू : आपत्कालीन SL {C.SL_PTS:g} pts | Breakeven {'ON +' + format(C.BE_PTS, 'g') if C.BE_ON else 'OFF'} | दर {C.RISK_POLL_SEC} सेकंद")
         while True:
             try:
                 time.sleep(max(3, C.RISK_POLL_SEC))
-                if not (C.SL_ON or C.TGT_ON):
-                    continue
                 pos = self.s.get("position")
                 if not pos or pos.get("broken") or self.halted() or not self.api.token or not self._market_open_now():
                     continue
@@ -1150,18 +1297,23 @@ class Bot:
                     if not pos or pos.get("broken") or self.halted():
                         continue
                     pts = self.open_pts(pos, spot)
-                    reason = None
-                    if C.SL_ON and pts <= -C.SL_PTS:
-                        reason = f"Fixed SL {C.SL_PTS:g} pts"
-                    elif C.TGT_ON and pts >= C.TGT_PTS:
-                        reason = f"Target {C.TGT_PTS:g} pts"
+                    if pts > float(pos.get("peak_pts", 0.0)) + 5:
+                        pos["peak_pts"] = pts
+                        save_state(self.s)
+                    if C.BE_ON and not pos.get("be_armed") and pts >= C.BE_PTS:
+                        self.arm_be(pos, pts)
+                    reason = code = None
+                    if pts <= -C.SL_PTS:
+                        reason, code = f"आपत्कालीन SL {C.SL_PTS:g} pts", "SL200"
+                    elif pos.get("be_armed") and pts <= 0:
+                        reason, code = "Breakeven (SL = entry)", "BE"
                     if not reason:
                         continue
                     log.info(f"{reason} लागला : spot {spot:.2f} | ref {self.ref_spot(pos):.2f} | {pts:+.2f} pts")
-                    if self.close_position(reason, spot):
+                    if self.close_position(reason, spot, code):
                         self.check_cap()
-                        NT.tg(f"{'🛑' if reason.startswith('Fixed SL') else '🎯'} {reason} लागला ({pts:+.1f} pts, spot {spot:.2f})\n"
-                              f"आता position FLAT — पुढच्या Supertrend flip ला नवीन entry.")
+                        NT.tg(f"{'🛑' if code == 'SL200' else '🔒'} {reason} लागला ({pts:+.1f} pts, spot {spot:.2f})\n"
+                              f"आता position FLAT — त्याच दिशेने परत entry नाही, पुढच्या Supertrend flip ची वाट.")
                         le = self.last_eval
                         if le:
                             self.push_status(le["dir"], le["line"], spot)
@@ -1175,7 +1327,7 @@ class Bot:
                  "/pnl — आजचा, या महिन्याचा आणि एकूण नफा\n"
                  "/trades — शेवटचे 5 trades\n"
                  "/log — bot चे शेवटचे 8 संदेश\n"
-                 "/pause — नवीन entry बंद (चालू trade चा exit flip / SL / Target वर होत राहील)\n"
+                 "/pause — नवीन entry बंद (चालू trade चा exit flip / SL / Breakeven / book वर होत राहील)\n"
                  "/resume — नवीन entry पुन्हा सुरू\n"
                  "/exit — चालू position आत्ता बंद (नंतर /exit YES ने खात्री)\n"
                  "/enter — flat असताना चालू trend नुसार आत्ता entry (नंतर /enter YES)\n"
@@ -1315,7 +1467,7 @@ class Bot:
                     spot = float(self.api.quote(C.INDEX_EXCH, C.INDEX_TOKEN).get("lp"))
                 except Exception:
                     spot = self.last_spot or 0.0
-                ok = self.close_position("MANUAL EXIT (Telegram)", spot)
+                ok = self.close_position("MANUAL EXIT (Telegram)", spot, "MANUAL")
             return "✅ Position बंद केली (तपशील वरच्या EXIT संदेशात)." if ok else "❌ Exit पूर्ण झाला नाही — HALT संदेश पहा आणि Flattrade app मध्ये positions तपासा."
         return "हा command माहित नाही. /help पाठवा."
 
@@ -1347,7 +1499,17 @@ class Bot:
         nxt = "-"
         if self.next_event:
             nxt = self.next_event[0].strftime("%d-%b %H:%M:%S") + " (" + self.next_event[1] + ")"
-        return (f"📍 {C.STRATEGY_NAME} {BOT_VERSION} | {C.MODE} | Cap {'ON' if C.CAP_ON else 'OFF'} | {'⏸ PAUSE' if self.paused() else '▶️ चालू'}\n"
+        f = self.flt
+        if not C.FILTER_ON:
+            ft = "OFF"
+        elif f and f.get("ok"):
+            ft = f"{f['cdate']} close {f['close']:,.2f} vs EMA{C.FILTER_LEN} {f['ema']:,.2f} → फक्त {f['allow']}"
+        elif f:
+            ft = f"⚠️ data नाही ({f.get('src')}) — entries बंद"
+        else:
+            ft = "8:50 login नंतर मोजेल"
+        return (f"📍 {C.STRATEGY_NAME} {BOT_VERSION} | {C.MODE} | Lots {C.LOT_MODE} {C.LOTS if C.LOT_MODE == 'FIXED' else ''} | {'⏸ PAUSE' if self.paused() else '▶️ चालू'}\n"
+                f"📏 Filter : {ft}\n"
                 f"🕒 शेवटची तपासणी : {last}\n"
                 f"🚦 Trend : {trend}\n"
                 f"📌 Position : {p}\n"
@@ -1395,11 +1557,20 @@ class Bot:
         except Exception:
             return True
 
+    def safe_filter(self, force=False):
+        if not C.FILTER_ON:
+            return
+        try:
+            self.filter_info(force=force)
+        except Exception as ex:
+            log.warning(f"filter: {ex}")
+
     def run(self):
         log.info(f"===== {C.STRATEGY_NAME} {BOT_VERSION} start | MODE {C.MODE} =====")
-        NT.tg(f"▶️ {C.STRATEGY_NAME} {BOT_VERSION} bot चालू | MODE {C.MODE} | Lots {C.LOTS} | Cap {'ON ₹' + format(C.CAP_AMT, ',.0f') if C.CAP_ON else 'OFF'}\n"
-              f"⭐ SL {C.SL_PTS:g} pts {'✅' if C.SL_ON else '❌'} | Target {C.TGT_PTS:g} pts {'✅' if C.TGT_ON else '❌'} | "
-              f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book ≥{C.BOOK_PTS:g} pts {'✅' if C.BOOK_ON else '❌'} | नंतर पुढच्या flip ची वाट")
+        NT.tg(f"▶️ {C.STRATEGY_NAME} {BOT_VERSION} bot चालू | MODE {C.MODE} | Lots {C.LOT_MODE} {C.LOTS if C.LOT_MODE == 'FIXED' else ''} (कमाल {C.LOTS_MAX})\n"
+              f"⭐ ST {C.ST_PERIOD}/{C.ST_MULT:g}/{C.ST_SOURCE} | EMA{C.FILTER_LEN} filter {'✅' if C.FILTER_ON else '❌'} | MONTHLY expiry\n"
+              f"⭐ SL {C.SL_PTS:g} pts | Breakeven +{C.BE_PTS:g} {'✅' if C.BE_ON else '❌'} | "
+              f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book ≥{C.BOOK_PTS:g} {'✅' if C.BOOK_ON else '❌'} | Target नाही")
         NT.flush_pending()
         if C.TG_TOKEN and C.TG_CHAT:
             threading.Thread(target=self.tg_poll_loop, daemon=True).start()   # 🆕 SS1.3 — Telegram commands
@@ -1419,6 +1590,7 @@ class Bot:
                     self.api.login()
                     self.sc.load()
                     self.reconcile()
+                    self.safe_filter()
                     logged_in_day = d
                 pending = [(t, k) for t, k in self.schedule(d) if (str(d), k, t.strftime("%H:%M")) not in done]
                 due = [(t, k) for t, k in pending if t <= now]
@@ -1430,6 +1602,7 @@ class Bot:
                         self.api.login(force=True)
                         self.sc.load(force=True)
                         self.reconcile()
+                        self.safe_filter(force=True)
                         logged_in_day = d
                     evs = [k for k in kinds if k in ("bar", "last")]
                     if evs and (now.hour, now.minute) <= (15, 29) and self.is_trading_day(d):
@@ -1476,13 +1649,19 @@ def cmd_check():
     atm = int(round(spot / C.STRIKE_STEP) * C.STRIKE_STEP)
     ce, pe = b.sc.get(exp, atm, "CE"), b.sc.get(exp, atm, "PE")
     print(f"\nExpiry ({C.EXPIRY_PICK}): {exp} | ATM {atm}")
+    f = b.filter_info(force=True)
+    print(f"EMA{C.FILTER_LEN} filter : {json.dumps(f, ensure_ascii=False, default=str)}")
+    try:
+        print(f"Lots ({C.LOT_MODE}) : {b.calc_lots(spot, (ce or {}).get('lot') or 65)} | broker भांडवल ₹{b.broker_capital():,.0f}")
+    except Exception as ex:
+        print(f"Lots : {ex}")
     for nm, inst in (("CE", ce), ("PE", pe)):
         if inst:
             lp, _ = b.ltp(inst["token"])
             print(f"  {nm}: {inst['tsym']} token {inst['token']} lot {inst['lot']} LTP {lp}")
         else:
             print(f"  {nm}: सापडला नाही!")
-    print(f"\nQty = {C.LOTS} lot x {C.LOT_SIZE or (ce or {}).get('lot')} | MODE {C.MODE} | State: {json.dumps(b.s, ensure_ascii=False, default=str)[:300]}")
+    print(f"\nFIXED Qty = {C.LOTS} lot x {C.LOT_SIZE or (ce or {}).get('lot')} | MODE {C.MODE} | State: {json.dumps(b.s, ensure_ascii=False, default=str)[:300]}")
     print("\n👉 वरचे Close / Trend TradingView 15m chart वरच्या Supertrend शी जुळवून पहा.\n")
 
 
@@ -1515,7 +1694,7 @@ def cmd_exit_now():
     b.api.login()
     b.sc.load()
     bars = b.candles(include_forming=True)
-    b.close_position("MANUAL EXIT (--exit-now)", bars[-1]["c"] if bars else 0)
+    b.close_position("MANUAL EXIT (--exit-now)", bars[-1]["c"] if bars else 0, "MANUAL")
     time.sleep(6)
 
 
