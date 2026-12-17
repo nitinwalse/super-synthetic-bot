@@ -1625,7 +1625,7 @@ class Bot:
                         self.api.login(force=True)
                         self.sc.load(force=True)
                         self.reconcile()
-                        self.safe_filter(force=True)
+                        self.safe_filter()                 # 🆕 ST-SF2.0 — 8:30 ला मोजला असेल तर पुन्हा नाही (दुहेरी संदेश नको)
                         logged_in_day = d
                     evs = [k for k in kinds if k in ("bar", "last")]
                     if evs and (now.hour, now.minute) <= (15, 29) and self.is_trading_day(d):
