@@ -1,0 +1,15 @@
+[Unit]
+Description=ST-S2 PAPER (Supertrend OTM2 option sell - paper only, no orders)
+After=network-online.target supersynth.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/super-synthetic-bot/sts2_paper
+ExecStart=/home/ubuntu/super-synthetic-bot/venv/bin/python -u sts2p.py
+Restart=always
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
