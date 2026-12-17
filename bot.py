@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- SUPER SYNTHETIC BOT  SS2.0  —  15 Min Supertrend Synthetic + EMA100 filter
+ SUPER SYNTHETIC BOT  ST-SF2.0  —  15 Min Supertrend Synthetic + EMA100 filter
  Flattrade (Noren / Pi API v2) LIVE  ·  AWS EC2  ·  Google Sheet journal  ·  Telegram
 =====================================================================================
  🆕 SS2.0 नियम (नितीन, 16-Dec-2026 · backtest NB-STX4 स्तर A पास) — सगळे levels NIFTY spot points :
@@ -14,7 +14,11 @@
                        c) नफा +100 pts झाला की SL = entry (Breakeven)  d) 15:15 ला नफा ≥ 100 pts → book  e) Target नाही
    5) Exit नंतर (flip सोडून) त्याच दिशेने परत entry नाही — पुढच्या flip ची वाट
    6) Lots : LOT_MODE=FIXED → LOTS (पहिला महिना 1–2) · AUTO → भांडवल ÷ (NIFTY × lot × 0.22), खाली round, कमाल 200, प्रत्येक entry ला
-   7) Telegram नोंद : SS2|तारीख|वेळ|BUY/SELL|entry|exit|कारण(FLIP/SL200/BE/BOOK315/ROLL)|pts|lots|₹
+   7) 🆕 ST-SF2.0 Telegram नोंदी (जानेवारीत backtest शी तुलना) :
+      SFL|तारीख|वेळ|ENTRY|BUY/SELL|spot|ST|EMA100|prev close|expiry|CE strike B/S@fill|PE strike B/S@fill|lots
+      SFL|तारीख|वेळ|EXIT|SL/BE/BOOK1515/FLIP/ROLL|entry spot|exit spot|points|gross ₹|charges ₹|net ₹
+      SFL|तारीख|वेळ|BLOCK|BUY/SELL flip|prev close|EMA100      ·      SFL|तारीख|EOD|position|open pts|महिन्याचा नफा ₹
+   8) Dry run : python bot.py --dryrun → ST(14,3,hlc3) रंग + prev close vs EMA100 Telegram वर (order नाही)
    (roll झाला तरी SL / Breakeven मूळ entry spot वरूनच)
  Flattrade API v2 : orders फक्त registered Static IP वरून, फक्त LIMIT orders -> bot LIMIT + chase वापरतो.
  सगळ्या settings .env मध्ये. Code मध्ये password / TOTP / key कधीही लिहू नका.
@@ -42,7 +46,7 @@ import requests
 import pyotp
 from dotenv import load_dotenv
 
-BOT_VERSION = "SS2.0"
+BOT_VERSION = "ST-SF2.0"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -853,6 +857,11 @@ class Bot:
               f"Spot {spot:.2f} | {exp} {atm}\n" +
               "\n".join(f"{l['bs']} {l['tsym']} x{l['qty']} @ {l['entry']:.2f}" for l in legs) +
               f"\nकारण: {reason} | Lots {lots} ({C.LOT_MODE}) | {C.MODE}" + self.levels_text(pos))
+        lg = {l["opt"]: l for l in legs}                                     # 🆕 ST-SF2.0 — SFL ENTRY नोंद
+        f, le, nw = self.flt or {}, self.last_eval or {}, now_ist()
+        NT.tg(f"SFL|{nw:%Y-%m-%d}|{nw:%H:%M}|ENTRY|{'BUY' if side == 'LONG' else 'SELL'}|{spot:.2f}|"
+              f"{(le.get('line') or 0):.2f}|{(f.get('ema') or 0):.2f}|{(f.get('close') or 0):.2f}|{exp}|"
+              f"CE {atm} {lg['CE']['bs']}@{lg['CE']['entry']:.2f}|PE {atm} {lg['PE']['bs']}@{lg['PE']['entry']:.2f}|{lots}")
         return True
 
     # ---------- 🆕 SS1.6 ⭐ नियम helpers ----------
@@ -1005,9 +1014,9 @@ class Bot:
         pts = (spot - pos["spot_entry"]) * (1 if pos["side"] == "LONG" else -1)
         nw = now_ist()
         NT.tg(f"{'✅' if net >= 0 else '🔻'} EXIT T-{tn} {pos['side']}\nकारण: {reason} | Spot {pos['spot_entry']:.2f} → {spot:.2f}\n"
-              f"Gross ₹{gross:,.0f} | Charges ₹{chg:,.0f} | Net ₹{net:,.0f}\nया महिन्याचा नफा ₹{self.s['month_real']:,.0f}\n"
-              f"SS2|{nw:%Y-%m-%d}|{nw:%H:%M}|{'BUY' if pos['side'] == 'LONG' else 'SELL'}|{pos['spot_entry']:.2f}|{spot:.2f}|"
-              f"{code}|{pts:+.1f}|{pos.get('lots', C.LOTS)}|₹{net:,.0f}")
+              f"Gross ₹{gross:,.0f} | Charges ₹{chg:,.0f} | Net ₹{net:,.0f}\nया महिन्याचा नफा ₹{self.s['month_real']:,.0f}")
+        NT.tg(f"SFL|{nw:%Y-%m-%d}|{nw:%H:%M}|EXIT|{code}|{pos['spot_entry']:.2f}|{spot:.2f}|{pts:+.2f}|"
+              f"{gross:.0f}|{chg:.0f}|{net:.0f}")                            # 🆕 ST-SF2.0 — SFL EXIT नोंद
         return True
 
     def trade_record(self, pos, status):
@@ -1173,7 +1182,7 @@ class Bot:
             pts = self.open_pts(pos, spot)
             log.info(f"3:15 book तपासणी : open {pts:+.2f} pts (हवे ≥ {C.BOOK_PTS:g})")
             if pts >= C.BOOK_PTS:
-                if not self.close_position(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} Book ≥{C.BOOK_PTS:g} pts", spot, "BOOK315"):
+                if not self.close_position(f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} Book ≥{C.BOOK_PTS:g} pts", spot, "BOOK1515"):
                     return
                 self.check_cap()
                 NT.tg(f"📘 {C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book : नफा {pts:+.1f} pts घेतला — आता पुढच्या Supertrend flip ची वाट.")
@@ -1214,6 +1223,9 @@ class Bot:
                 else:
                     NT.tg(f"🚫 Flip {'UP 🟢' if sig_buy else 'DOWN 🔴'} आला, पण filter : {fwhy} → {'BUY' if sig_buy else 'SELL'} नाही.\n"
                           f"Position FLAT — पुढच्या flip ची वाट.")
+                    f, nw = self.flt or {}, now_ist()                    # 🆕 ST-SF2.0 — SFL BLOCK नोंद
+                    NT.tg(f"SFL|{nw:%Y-%m-%d}|{nw:%H:%M}|BLOCK|{'BUY' if sig_buy else 'SELL'} flip|"
+                          f"{(f.get('close') or 0):.2f}|{(f.get('ema') or 0):.2f}")
         # entry fail झाली तर last_dir बदलू नका -> पुढच्या candle ला पुन्हा प्रयत्न
         if entered_ok:
             self.s["last_dir"] = d
@@ -1244,6 +1256,12 @@ class Bot:
         NT.sheet("daily", {"date": dk, "realized": r2(day_real), "open_mtm": r2(m), "month_real": r2(self.s.get("month_real", 0)),
                            "position": "FLAT" if not self.s.get("position") else self.s["position"]["side"], "cap_hit": bool(self.s.get("cap_hit"))})
         NT.tg(f"📊 EOD {dk} | आजचा realized ₹{day_real:,.0f} | Open MTM ₹{(m or 0):,.0f} | महिना ₹{self.s.get('month_real', 0):,.0f}")
+        pos, opts = self.s.get("position"), ""                               # 🆕 ST-SF2.0 — SFL EOD नोंद
+        if pos:
+            sp = (self.last_tick or (None, None))[1] or (self.last_eval or {}).get("spot")
+            opts = f"{self.open_pts(pos, sp):+.2f}" if sp else ""
+        NT.tg(f"SFL|{dk}|EOD|{'FLAT' if not pos else ('BUY' if pos['side'] == 'LONG' else 'SELL') + ' T-' + str(pos['trade_no'])}|"
+              f"{opts}|{float(self.s.get('month_real', 0)):.0f}")
 
     def reconcile(self):
         if C.MODE != "LIVE":
@@ -1304,7 +1322,7 @@ class Bot:
                         self.arm_be(pos, pts)
                     reason = code = None
                     if pts <= -C.SL_PTS:
-                        reason, code = f"आपत्कालीन SL {C.SL_PTS:g} pts", "SL200"
+                        reason, code = f"आपत्कालीन SL {C.SL_PTS:g} pts", "SL"
                     elif pos.get("be_armed") and pts <= 0:
                         reason, code = "Breakeven (SL = entry)", "BE"
                     if not reason:
@@ -1312,7 +1330,7 @@ class Bot:
                     log.info(f"{reason} लागला : spot {spot:.2f} | ref {self.ref_spot(pos):.2f} | {pts:+.2f} pts")
                     if self.close_position(reason, spot, code):
                         self.check_cap()
-                        NT.tg(f"{'🛑' if code == 'SL200' else '🔒'} {reason} लागला ({pts:+.1f} pts, spot {spot:.2f})\n"
+                        NT.tg(f"{'🛑' if code == 'SL' else '🔒'} {reason} लागला ({pts:+.1f} pts, spot {spot:.2f})\n"
                               f"आता position FLAT — त्याच दिशेने परत entry नाही, पुढच्या Supertrend flip ची वाट.")
                         le = self.last_eval
                         if le:
@@ -1571,6 +1589,11 @@ class Bot:
               f"⭐ ST {C.ST_PERIOD}/{C.ST_MULT:g}/{C.ST_SOURCE} | EMA{C.FILTER_LEN} filter {'✅' if C.FILTER_ON else '❌'} | MONTHLY expiry\n"
               f"⭐ SL {C.SL_PTS:g} pts | Breakeven +{C.BE_PTS:g} {'✅' if C.BE_ON else '❌'} | "
               f"{C.BOOK_TIME[0]}:{C.BOOK_TIME[1]:02d} book ≥{C.BOOK_PTS:g} {'✅' if C.BOOK_ON else '❌'} | Target नाही")
+        if not self.s.get("sf2_announced"):                                    # 🆕 ST-SF2.0 — एकदाच
+            NT.tg(f"ST-SF2.0 सुरू · ST {C.ST_PERIOD},{C.ST_MULT:g} {C.ST_SOURCE} · EMA{C.FILTER_LEN} filter · SL{C.SL_PTS:g} · "
+                  f"BE{C.BE_PTS:g} · BK{C.BOOK_PTS:g} · {C.LOTS if C.LOT_MODE == 'FIXED' else 'AUTO'} lot")
+            self.s["sf2_announced"] = ts()
+            save_state(self.s)
         NT.flush_pending()
         if C.TG_TOKEN and C.TG_CHAT:
             threading.Thread(target=self.tg_poll_loop, daemon=True).start()   # 🆕 SS1.3 — Telegram commands
@@ -1665,6 +1688,23 @@ def cmd_check():
     print("\n👉 वरचे Close / Trend TradingView 15m chart वरच्या Supertrend शी जुळवून पहा.\n")
 
 
+def cmd_dryrun():
+    """🆕 ST-SF2.0 — ST(14,3,hlc3) रंग + आदला close vs EMA100 Telegram वर (order नाही) — TradingView शी जुळवा"""
+    b = Bot()
+    b.api.login()
+    bars = b.candles()
+    dirs, lines = supertrend(bars)
+    f = b.filter_info(force=True)
+    bar, nw = bars[-1], now_ist()
+    msg = (f"🧪 DRY RUN {BOT_VERSION} | शेवटची 15m candle {bar['t']:%d-%b %H:%M} close {bar['c']:.2f}\n"
+           f"Supertrend {C.ST_PERIOD},{C.ST_MULT:g} {C.ST_SOURCE} : {'हिरवा UP 🟢' if dirs[-1] == 1 else 'लाल DOWN 🔴'} | line {(lines[-1] or 0):.2f}\n"
+           f"आदला close ({f.get('cdate')}) {(f.get('close') or 0):.2f} vs EMA{C.FILTER_LEN} {(f.get('ema') or 0):.2f} → फक्त {f.get('allow')}\n"
+           f"SFL|{nw:%Y-%m-%d}|{nw:%H:%M}|DRY|{'UP' if dirs[-1] == 1 else 'DOWN'}|{(lines[-1] or 0):.2f}|{(f.get('close') or 0):.2f}|{(f.get('ema') or 0):.2f}")
+    print(msg)
+    NT.tg(msg)
+    time.sleep(6)
+
+
 def cmd_sheet_test():
     NT.sheet("log", {"time": ts(), "level": "TEST", "msg": "AWS bot कडून test संदेश ✅"})
     NT.tg("✅ Telegram test — Super Synthetic bot")
@@ -1703,6 +1743,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="login + candles + supertrend + ATM symbols (order नाही)")
     ap.add_argument("--manual-login", action="store_true")
     ap.add_argument("--sheet-test", action="store_true")
+    ap.add_argument("--dryrun", action="store_true", help="ST रंग + EMA100 filter Telegram वर (order नाही)")
     ap.add_argument("--resync-sheet", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--clear-halt", action="store_true")
@@ -1714,6 +1755,8 @@ def main():
         manual_login()
     elif a.sheet_test:
         cmd_sheet_test()
+    elif a.dryrun:
+        cmd_dryrun()
     elif a.resync_sheet:
         cmd_resync()
     elif a.status:
