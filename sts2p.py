@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- ST-S2 PAPER  STP1.0  —  Supertrend दिशेने NIFTY OTM2 option SELL (फक्त PAPER, खरे order नाहीत)
+ ST-S2 PAPER  STP1.1  —  Supertrend दिशेने NIFTY OTM2 option SELL (फक्त PAPER, खरे order नाहीत)
  त्याच Flattrade server वर, ST-SF2 (bot.py) ला हात न लावता.
 =====================================================================================
  नियम :
@@ -14,8 +14,11 @@
             SL / target नाही.
    Paper fill : SELL = त्या क्षणाचा खरा BID (bp1) · BUY back = खरा ASK (sp1) · Qty 1 lot (65)
    Charges : brokerage + STT 0.15% sell + exchange + SEBI + stamp + GST (ST-SF2 च्या .env मधले दर)
-   Telegram : STS2P|YYYY-MM-DD|HH:MM|ENTRY/EXIT|PUT/CALL|strike|expiry|bid|ask|ltp|spot|reason|pnl_pts|pnl_rs|charges
-              रोज 15:30 : STS2P_DAY|दिनांक|trades|एकूण pnl ₹|चालू position
+   Telegram : STS2P|YYYY-MM-DD|HH:MM|ENTRY/EXIT|PUT/CALL|strike|expiry|bid|ask|ltp|spot|reason|pnl_pts|pnl_rs|charges|slip_pts
+              (slip_pts = ltp आणि भरलेल्या bid/ask मधला फरक : SELL = ltp − bid · BUY = ask − ltp)
+              रोज 15:30 : STS2P_DAY|दिनांक|आजचे trades|आजचा pnl ₹|एकूण pnl ₹|एकूण trades n|सरासरी slip pts|चालू position
+   /sts2p command : ST-SF2 (bot.py) उत्तर देतो — हा program Telegram ऐकत नाही.
+   🆕 STP1.1 : repo च्या मुख्य folder मध्ये चालतो · data/logs ~/sts2p_data मध्ये (ST-SF2 च्या data/ पासून वेगळे)
 
  सुरक्षितता (महत्त्वाचे) :
    • हा program कधीही order टाकत नाही (PlaceOrder / Modify / Cancel चा code यात नाहीच).
@@ -23,7 +26,7 @@
      (स्वतः login केला असता तर ST-SF2 चे session बंद पडू शकले असते.)
    • ST-SF2 चा .env फक्त वाचतो, बदलत नाही. Telegram वर फक्त संदेश पाठवतो (commands ऐकत नाही —
      त्यामुळे ST-SF2 च्या /status वगैरे commands ला अडथळा नाही).
-   • स्वतःचा data / logs या folder मध्येच (sts2_paper/data, sts2_paper/logs).
+   • स्वतःचा data / logs ~/sts2p_data मध्येच.
 =====================================================================================
 """
 import os
@@ -41,12 +44,12 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import dotenv_values
 
-VERSION = "STP1.0"
+VERSION = "STP1.1"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
-LIVE = os.path.dirname(BASE)                                  # ~/super-synthetic-bot (फक्त वाचणे)
-DATA = os.path.join(BASE, "data")
-LOGS = os.path.join(BASE, "logs")
+LIVE = BASE if os.path.exists(os.path.join(BASE, ".env")) else os.path.dirname(BASE)   # ~/super-synthetic-bot (फक्त वाचणे)
+DATA = os.path.expanduser("~/sts2p_data")                     # 🆕 STP1.1 — ST-SF2 च्या data/ पासून वेगळे
+LOGS = os.path.join(DATA, "logs")
 os.makedirs(DATA, exist_ok=True)
 os.makedirs(LOGS, exist_ok=True)
 STATE_FILE = os.path.join(DATA, "state.json")
@@ -392,10 +395,10 @@ class Paper:
         j = self.feed.quote("NFO", token)
         return fnum(j.get("bp1")), fnum(j.get("sp1")), fnum(j.get("lp"))
 
-    def line(self, act, p, bid, ask, ltp, spot, reason, pts="", rs="", chg=""):
+    def line(self, act, p, bid, ask, ltp, spot, reason, pts="", rs="", chg="", slip=0.0):
         n = now_ist()
         tg(f"STS2P|{n:%Y-%m-%d}|{n:%H:%M}|{act}|{p['side']}|{p['strike']}|{p['expiry']}|{bid:.2f}|{ask:.2f}|{ltp:.2f}|"
-           f"{spot:.2f}|{reason}|{pts}|{rs}|{chg}")
+           f"{spot:.2f}|{reason}|{pts}|{rs}|{chg}|{slip:+.2f}")
 
     def enter(self, d, reason):
         now = now_ist()
@@ -417,11 +420,12 @@ class Paper:
         if fill <= 0:
             tg(f"⚠️ STS2P : {inst['tsym']} चा भाव मिळाला नाही — entry skip")
             return False
+        slip = (ltp - fill) if ltp > 0 else 0.0                     # SELL : ltp − bid
         p = {"side": side, "dir": d, "strike": strike, "expiry": str(exp), "tsym": inst["tsym"], "token": inst["token"],
-             "entry": fill, "entry_time": ts(), "entry_spot": sp, "chg": leg_charges(fill, C.QTY, "S")}
+             "entry": fill, "entry_time": ts(), "entry_spot": sp, "chg": leg_charges(fill, C.QTY, "S"), "entry_slip": slip}
         self.s["position"] = p
         save_state(self.s)
-        self.line("ENTRY", p, bid, ask, ltp, sp, reason + note)
+        self.line("ENTRY", p, bid, ask, ltp, sp, reason + note, slip=slip)
         return True
 
     def exit(self, reason):
@@ -440,11 +444,12 @@ class Paper:
         chg = p["chg"] + leg_charges(fill, C.QTY, "B")
         rs = pts * C.QTY
         net = rs - chg
-        self.line("EXIT", p, bid, ask, ltp, sp, reason + note, f"{pts:+.2f}", f"{rs:.0f}", f"{chg:.0f}")
+        xslip = (fill - ltp) if ltp > 0 else 0.0                   # BUY : ask − ltp
+        self.line("EXIT", p, bid, ask, ltp, sp, reason + note, f"{pts:+.2f}", f"{rs:.0f}", f"{chg:.0f}", slip=xslip)
         row = {"entry_time": p["entry_time"], "exit_time": ts(), "side": p["side"], "strike": p["strike"], "expiry": p["expiry"],
                "tsym": p["tsym"], "entry": round(p["entry"], 2), "exit": round(fill, 2), "entry_spot": p["entry_spot"],
                "exit_spot": sp, "reason": reason, "pnl_pts": round(pts, 2), "pnl_rs": round(rs, 2), "charges": round(chg, 2),
-               "net": round(net, 2)}
+               "net": round(net, 2), "entry_slip": round(p.get("entry_slip", 0.0), 2), "exit_slip": round(xslip, 2)}
         new = not os.path.exists(TRADES_CSV)
         with open(TRADES_CSV, "a", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(row))
@@ -501,7 +506,16 @@ class Paper:
                 pos = f"{p['side']} {p['strike']} {p['expiry']} @{p['entry']:.2f} MTM ₹{mtm:,.0f}"
             except Exception:
                 pos = f"{p['side']} {p['strike']} {p['expiry']} @{p['entry']:.2f}"
-        tg(f"STS2P_DAY|{dk}|{dd['trades']}|{dd['net']:.0f}|{pos}")
+        rows = []
+        try:
+            with open(TRADES_CSV, encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+        except Exception:
+            pass
+        tot = sum(fnum(r.get("net")) for r in rows)
+        sl = [fnum(r.get("entry_slip")) + fnum(r.get("exit_slip")) for r in rows]
+        avg = (sum(sl) / len(sl)) if sl else 0.0
+        tg(f"STS2P_DAY|{dk}|{dd['trades']}|{dd['net']:.0f}|{tot:.0f}|{len(rows)}|{avg:.2f}|{pos}")
 
     # ---------- schedule ----------
     def is_trading_day(self, d):

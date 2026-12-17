@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 User=ubuntu
-WorkingDirectory=/home/ubuntu/super-synthetic-bot/sts2_paper
+WorkingDirectory=/home/ubuntu/super-synthetic-bot
 ExecStart=/home/ubuntu/super-synthetic-bot/venv/bin/python -u sts2p.py
 Restart=always
 RestartSec=30

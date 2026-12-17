@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 =====================================================================================
- SUPER SYNTHETIC BOT  ST-SF2.0  —  15 Min Supertrend Synthetic + EMA100 filter
+ SUPER SYNTHETIC BOT  ST-SF2.1  —  15 Min Supertrend Synthetic + EMA100 filter
  Flattrade (Noren / Pi API v2) LIVE  ·  AWS EC2  ·  Google Sheet journal  ·  Telegram
 =====================================================================================
  🆕 SS2.0 नियम (नितीन, 16-Dec-2026 · backtest NB-STX4 स्तर A पास) — सगळे levels NIFTY spot points :
@@ -18,6 +18,10 @@
       SFL|तारीख|वेळ|ENTRY|BUY/SELL|spot|ST|EMA100|prev close|expiry|CE strike B/S@fill|PE strike B/S@fill|lots
       SFL|तारीख|वेळ|EXIT|SL/BE/BOOK1515/FLIP/ROLL|entry spot|exit spot|points|gross ₹|charges ₹|net ₹
       SFL|तारीख|वेळ|BLOCK|BUY/SELL flip|prev close|EMA100      ·      SFL|तारीख|EOD|position|open pts|महिन्याचा नफा ₹
+   🆕 ST-SF2.1 (trading नियम बदल नाही) : खर्चाचा अभ्यास —
+      ENTRY : SFL_SLIP (signal spot · CE/PE LTP → fill slip) · EXIT : SFL_COST (spot vs synthetic vs charges = cost_pts)
+      प्रत्येक exit + EOD : SFL_STUDY|n/20|सरासरी|median|सर्वात वाईट|pnl|निर्णय (फक्त माहिती, काहीही बंद करत नाही)
+      Commands : /sflcost (शेवटचे 20 trades) · /sts2p (ST-S2 paper bot चा हिशोब — paper bot स्वतः Telegram ऐकत नाही)
    8) Dry run : python bot.py --dryrun → ST(14,3,hlc3) रंग + prev close vs EMA100 Telegram वर (order नाही)
    (roll झाला तरी SL / Breakeven मूळ entry spot वरूनच)
  Flattrade API v2 : orders फक्त registered Static IP वरून, फक्त LIMIT orders -> bot LIMIT + chase वापरतो.
@@ -46,7 +50,7 @@ import requests
 import pyotp
 from dotenv import load_dotenv
 
-BOT_VERSION = "ST-SF2.0"
+BOT_VERSION = "ST-SF2.1"
 IST = ZoneInfo("Asia/Kolkata")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -62,6 +66,8 @@ PAUSE_FILE = os.path.join(DATA, "PAUSE")          # 🆕 SS1.3 — /pause : न�
 TRADES_CSV = os.path.join(DATA, "trades.csv")
 ORDERS_CSV = os.path.join(DATA, "orders.csv")
 PENDING_SHEET = os.path.join(DATA, "pending_sheet.jsonl")
+COST_FROM = "2026-12-16"                          # 🆕 ST-SF2.1 — खर्च अभ्यास या दिवसापासूनच्या trades वर
+PAPER_DATA = os.path.expanduser("~/sts2p_data")    # 🆕 ST-SF2.1 — ST-S2 paper bot चा data (फक्त वाचणे)
 SCRIP_FILE = os.path.join(DATA, "nfo_index.csv")
 HOLIDAY_FILE = os.path.join(BASE, "holidays.txt")
 
@@ -687,6 +693,95 @@ def leg_charges(price, qty, bs):
     return brk + stt + exch + sebi + stamp + gst
 
 
+# ================================================================= 🆕 ST-SF2.1 खर्चाचा अभ्यास
+def _fl(x):
+    try:
+        return float(x)
+    except Exception:
+        return None
+
+
+def cost_calc(r):
+    """trade_record / trades.csv ची ओळ → spot vs synthetic vs charges. cost_pts = spot_pts − syn_pts + charges_pts"""
+    sg = 1 if str(r.get("side", "")).upper().startswith("BUY") else -1
+    k, si, so = _fl(r.get("strike")), _fl(r.get("spot_entry")), _fl(r.get("spot_exit"))
+    ci, co, pi, po = _fl(r.get("ce_entry")), _fl(r.get("ce_exit")), _fl(r.get("pe_entry")), _fl(r.get("pe_exit"))
+    qty, chg, net = _fl(r.get("qty")) or 65.0, _fl(r.get("charges")) or 0.0, _fl(r.get("net")) or 0.0
+    if None in (k, si, so, ci, co, pi, po):
+        return None
+    syn_in, syn_out = k + ci - pi, k + co - po
+    spot_pts, syn_pts = (so - si) * sg, (syn_out - syn_in) * sg
+    cp = chg / qty
+    return {"n": r.get("trade_no"), "date": str(r.get("exit_time", ""))[:10], "side": "BUY" if sg == 1 else "SELL",
+            "spot_in": si, "spot_out": so, "spot_pts": spot_pts, "syn_in": syn_in, "syn_out": syn_out, "syn_pts": syn_pts,
+            "basis_in": syn_in - si, "basis_out": syn_out - so, "charges": chg, "charges_pts": cp,
+            "cost_pts": spot_pts - syn_pts + cp, "pnl": net}
+
+
+def cost_rows():
+    try:
+        with open(TRADES_CSV, encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if str(r.get("entry_time", ""))[:10] >= COST_FROM]
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        c = cost_calc(r)
+        if c:
+            out.append(c)
+    return out
+
+
+def study_verdict(n, avg):
+    if n < 20:
+        return "मोजणी चालू"
+    if avg <= 12:
+        return "✅ चालू ठेवा"
+    if avg <= 20:
+        return "🟡 काठावर"
+    return "🔴 ST-SF2 बंद करून ST-S2 विचार करा"
+
+
+def study_line():
+    cs = cost_rows()
+    n = len(cs)
+    if not n:
+        return f"SFL_STUDY|0/20|-|-|-|0|मोजणी चालू ({COST_FROM} पासून अजून trade नाही)"
+    v = sorted(c["cost_pts"] for c in cs)
+    avg = sum(v) / n
+    med = v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+    return (f"SFL_STUDY|{n}/20|{avg:+.2f}|{med:+.2f}|{v[-1]:+.2f}|{sum(c['pnl'] for c in cs):.0f}|{study_verdict(n, avg)}")
+
+
+def sts2p_text(bot):
+    try:
+        with open(os.path.join(PAPER_DATA, "state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        return "ST-S2 PAPER चा data सापडला नाही (sts2p service चालू आहे का?)"
+    rows = []
+    try:
+        with open(os.path.join(PAPER_DATA, "trades.csv"), encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    except Exception:
+        pass
+    net = sum(_fl(r.get("net")) or 0 for r in rows)
+    slips = [(_fl(r.get("entry_slip")) or 0) + (_fl(r.get("exit_slip")) or 0) for r in rows]
+    p = st.get("position")
+    pos = "FLAT"
+    if p:
+        pos = f"{p['side']} SELL {p['strike']} {p['expiry']} @ {p['entry']:.2f} (entry {p['entry_time'][5:16]})"
+        try:
+            j = bot.api.quote("NFO", p["token"])
+            ask = float(j.get("sp1") or 0) or float(j.get("lp") or 0)
+            pos += f"\nआत्ता ask {ask:.2f} → MTM ₹{(p['entry'] - ask) * 65:,.0f}"
+        except Exception:
+            pass
+    return (f"🧪 ST-S2 PAPER\n📌 {pos}\n"
+            f"✅ बंद trades {len(rows)} | एकूण net ₹{net:,.0f}" +
+            (f" | सरासरी slip {sum(slips) / len(slips):.2f} pts/trade" if slips else ""))
+
+
 # ================================================================= THE BOT
 class Bot:
     def __init__(self):
@@ -745,8 +840,10 @@ class Bot:
     def exec_leg(self, inst, bs, qty, trade_no, action):
         """परत : सरासरी fill price, किंवा None (fail)."""
         tsym, token = inst["tsym"], inst["token"]
+        self.leg_ltp0 = None                         # 🆕 ST-SF2.1 — order आधीचा LTP (slip मोजण्यासाठी)
         if C.MODE != "LIVE":
             px, _ = self.ltp(token)
+            self.leg_ltp0 = px
             self.order_log({"time": ts(), "trade_no": trade_no, "action": action, "tsym": tsym, "bs": bs, "qty": qty,
                             "limit": px, "avg": px, "order_no": "PAPER", "status": "COMPLETE", "tries": 0, "mode": "PAPER", "remark": ""})
             return px
@@ -754,6 +851,8 @@ class Bot:
         while remain > 0:
             chunk = min(remain, C.FREEZE_QTY)
             ltp, q = self.ltp(token)
+            if self.leg_ltp0 is None:
+                self.leg_ltp0 = ltp
             price = self._px(ltp, bs, 1, q)
             r = self.api.place(bs, tsym, chunk, price, f"SS{trade_no}{action[:2]}")
             ordno = r.get("norenordno") if isinstance(r, dict) else None
@@ -844,7 +943,7 @@ class Bot:
                 NT.tg(f"⚠️ Trade {tn} entry fail ({inst['tsym']}) — position flat, पुढच्या candle ला पुन्हा प्रयत्न")
                 return False
             legs.append({"bs": bs, "opt": opt, "tsym": inst["tsym"], "token": inst["token"], "qty": qty, "entry": px,
-                         "exit": None, "chg": leg_charges(px, qty, bs)})
+                         "exit": None, "chg": leg_charges(px, qty, bs), "ltp0": self.leg_ltp0})
         pos = {"side": side, "trade_no": tn, "legs": legs, "expiry": str(exp), "strike": atm, "lot": lot, "qty": qty,
                "entry_time": ts(), "bar_time": str(bar_time), "spot_entry": spot, "entry_reason": reason,
                "ref_spot": float(ref) if ref else float(spot),          # 🆕 SS1.6 — SL चा आधार (roll नंतरही मूळ)
@@ -862,6 +961,17 @@ class Bot:
         NT.tg(f"SFL|{nw:%Y-%m-%d}|{nw:%H:%M}|ENTRY|{'BUY' if side == 'LONG' else 'SELL'}|{spot:.2f}|"
               f"{(le.get('line') or 0):.2f}|{(f.get('ema') or 0):.2f}|{(f.get('close') or 0):.2f}|{exp}|"
               f"CE {atm} {lg['CE']['bs']}@{lg['CE']['entry']:.2f}|PE {atm} {lg['PE']['bs']}@{lg['PE']['entry']:.2f}|{lots}")
+        try:                                                                  # 🆕 ST-SF2.1 — SFL_SLIP
+            def sl(l):
+                l0 = l.get("ltp0") or l["entry"]
+                return (l["entry"] - l0) if l["bs"] == "B" else (l0 - l["entry"])
+            ce, pe = lg["CE"], lg["PE"]
+            NT.tg(f"SFL_SLIP|{nw:%Y-%m-%d}|{nw:%H:%M}|#{tn}|signal spot {spot:.2f}|"
+                  f"CE {ce['bs']} ltp {(ce.get('ltp0') or 0):.2f}→fill {ce['entry']:.2f} ({sl(ce):+.2f})|"
+                  f"PE {pe['bs']} ltp {(pe.get('ltp0') or 0):.2f}→fill {pe['entry']:.2f} ({sl(pe):+.2f})|"
+                  f"slip {sl(ce) + sl(pe):+.2f} pts|basis_in {atm + ce['entry'] - pe['entry'] - spot:+.2f}")
+        except Exception as ex:
+            log.warning(f"SFL_SLIP: {ex}")
         return True
 
     # ---------- 🆕 SS1.6 ⭐ नियम helpers ----------
@@ -1003,6 +1113,15 @@ class Bot:
         pos.update({"exit_time": ts(), "spot_exit": spot, "exit_reason": reason, "gross": gross, "charges": chg, "net": net})
         rec = self.trade_record(pos, status="CLOSED")
         append_csv(TRADES_CSV, rec)
+        try:                                                                  # 🆕 ST-SF2.1 — SFL_COST + SFL_STUDY
+            c, nw2 = cost_calc(rec), now_ist()
+            NT.tg(f"SFL_COST|{nw2:%Y-%m-%d}|{nw2:%H:%M}|#{tn}|{'BUY' if pos['side'] == 'LONG' else 'SELL'}|"
+                  f"{c['spot_in']:.2f}|{c['spot_out']:.2f}|{c['spot_pts']:+.2f}|{c['syn_in']:.2f}|{c['syn_out']:.2f}|"
+                  f"{c['syn_pts']:+.2f}|{c['basis_in']:+.2f}|{c['basis_out']:+.2f}|{c['charges']:.0f}|{c['charges_pts']:.2f}|"
+                  f"{c['cost_pts']:+.2f}|{c['pnl']:.0f}")
+            NT.tg(study_line())
+        except Exception as ex:
+            log.warning(f"SFL_COST: {ex}")
         NT.sheet("trade_close", rec)
         # month + day realized
         self.s["month_real"] = float(self.s.get("month_real", 0)) + net
@@ -1260,6 +1379,7 @@ class Bot:
         if pos:
             sp = (self.last_tick or (None, None))[1] or (self.last_eval or {}).get("spot")
             opts = f"{self.open_pts(pos, sp):+.2f}" if sp else ""
+        NT.tg(study_line())                                                  # 🆕 ST-SF2.1
         NT.tg(f"SFL|{dk}|EOD|{'FLAT' if not pos else ('BUY' if pos['side'] == 'LONG' else 'SELL') + ' T-' + str(pos['trade_no'])}|"
               f"{opts}|{float(self.s.get('month_real', 0)):.0f}")
 
@@ -1349,6 +1469,8 @@ class Bot:
                  "/resume — नवीन entry पुन्हा सुरू\n"
                  "/exit — चालू position आत्ता बंद (नंतर /exit YES ने खात्री)\n"
                  "/enter — flat असताना चालू trend नुसार आत्ता entry (नंतर /enter YES)\n"
+                 "/sflcost — शेवटच्या 20 trades चा खर्च (cost pts) + निर्णय\n"
+                 "/sts2p — ST-S2 PAPER bot ची चालू position + एकूण हिशोब\n"
                  "/help — ही यादी")
 
     def tg_reply(self, text):
@@ -1412,6 +1534,18 @@ class Bot:
             return self.HELP_TEXT
         if cmd == "/status":
             return self.status_text()
+        if cmd == "/sflcost":                     # 🆕 ST-SF2.1
+            cs = cost_rows()[-20:]
+            if not cs:
+                return f"{COST_FROM} पासून अजून बंद trade नाही."
+            out = [f"🧾 खर्च अभ्यास (शेवटचे {len(cs)}, {COST_FROM} पासून) — cost = spot pts − synthetic pts + charges pts"]
+            for c in cs:
+                out.append(f"#{c['n']} {c['date'][5:]} {c['side']} | spot {c['spot_pts']:+.1f} syn {c['syn_pts']:+.1f} "
+                           f"chg {c['charges_pts']:.1f} → cost {c['cost_pts']:+.1f} | ₹{c['pnl']:,.0f}")
+            out.append(study_line())
+            return "\n".join(out)
+        if cmd == "/sts2p":                       # 🆕 ST-SF2.1 — paper bot चा data फक्त वाचतो
+            return sts2p_text(self)
         if cmd == "/pnl":
             return self.pnl_text()
         if cmd == "/trades":
